@@ -226,10 +226,17 @@ html, body {
 .settings-grid {
   display: grid;
   grid-template-columns: 1fr 1fr;
+  align-items: start;
   gap: 16px;
-  padding: 16px 20px;
+  padding: 16px 20px 36px;
   overflow-y: auto;
   flex: 1;
+}
+
+.settings-grid .panel {
+  height: auto;
+  min-height: auto;
+  overflow: visible;
 }
 
 .panel {

@@ -190,47 +190,91 @@ pub fn clean_singleton_locks(profile_dir: &Path) {
     }
 }
 
+/// 해당 PostReel 전용 프로필 디렉터리만 점유 중인 잔여 Chrome 프로세스를 정리한다.
+/// (사용자의 일반 개인 Chrome 창은 건드리지 않음)
+pub fn kill_stale_chrome_for_profile(profile_dir: &Path) {
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x08000000;
+        let escaped = profile_dir.to_string_lossy().replace('\'', "''");
+        let ps = format!(
+            "Get-CimInstance Win32_Process -Filter \"Name='chrome.exe' OR Name='msedge.exe'\" | Where-Object {{ $_.CommandLine -and $_.CommandLine.Contains('{}') }} | ForEach-Object {{ Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }}",
+            escaped
+        );
+        let _ = std::process::Command::new("powershell")
+            .args(["-NoProfile", "-NonInteractive", "-Command", &ps])
+            .creation_flags(CREATE_NO_WINDOW)
+            .output();
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let target = profile_dir.to_string_lossy().to_string();
+        let _ = std::process::Command::new("pkill")
+            .args(["-f", &target])
+            .output();
+    }
+}
+
 pub async fn launch_chrome(
     profile_dir: &Path,
     headless: bool,
 ) -> Result<(Browser, JoinHandle<()>)> {
     let exe = find_chrome_exe()?;
-    clean_singleton_locks(profile_dir);
 
-    let mut builder = BrowserConfig::builder()
-        .chrome_executable(exe)
-        .user_data_dir(profile_dir)
-        .port(0)
-        .viewport(None)
-        .window_size(1360, 920)
-        .arg("--disable-blink-features=AutomationControlled")
-        .arg("--no-first-run")
-        .arg("--no-default-browser-check")
-        .arg("--no-service-autorun")
-        .arg("--password-store=basic")
-        .arg("--disable-infobars");
+    for attempt in 0..2 {
+        kill_stale_chrome_for_profile(profile_dir);
+        clean_singleton_locks(profile_dir);
+        if attempt > 0 {
+            tokio::time::sleep(std::time::Duration::from_millis(700)).await;
+        }
 
-    if headless {
-        builder = builder.new_headless_mode();
-    } else {
-        builder = builder.with_head();
+        let mut builder = BrowserConfig::builder()
+            .chrome_executable(&exe)
+            .user_data_dir(profile_dir)
+            .port(0)
+            .viewport(None)
+            .window_size(1360, 920)
+            .arg("--disable-blink-features=AutomationControlled")
+            .arg("--no-first-run")
+            .arg("--no-default-browser-check")
+            .arg("--no-service-autorun")
+            .arg("--password-store=basic")
+            .arg("--disable-infobars");
+
+        if headless {
+            builder = builder.new_headless_mode();
+        } else {
+            builder = builder.with_head();
+        }
+
+        let config = builder
+            .build()
+            .map_err(|e| anyhow!("Chrome 실행 설정 생성 실패: {}", e))?;
+
+        match Browser::launch(config).await {
+            Ok((browser, mut handler)) => {
+                let handle = tokio::spawn(async move {
+                    while let Some(_evt) = handler.next().await {
+                        // 최신 Chrome의 미지원 CDP 이벤트 파싱 오류(Err)를 무시하고 루프를 유지해야 oneshot canceled를 방지함
+                    }
+                });
+                return Ok((browser, handle));
+            }
+            Err(e) if attempt == 0 => {
+                let _ = e;
+                continue;
+            }
+            Err(e) => {
+                return Err(anyhow!(
+                    "Chrome 실행 실패 (열려 있는 자동화 창이 있다면 닫고 다시 시도하세요): {}",
+                    e
+                ));
+            }
+        }
     }
 
-    let config = builder
-        .build()
-        .map_err(|e| anyhow!("Chrome 실행 설정 생성 실패: {}", e))?;
-
-    let (browser, mut handler) = Browser::launch(config)
-        .await
-        .map_err(|e| anyhow!("Chrome 실행 실패 (열려 있는 자동화 창이 있다면 닫고 다시 시도하세요): {}", e))?;
-
-    let handle = tokio::spawn(async move {
-        while let Some(_evt) = handler.next().await {
-            // 최신 Chrome의 미지원 CDP 이벤트 파싱 오류(Err)를 무시하고 루프를 유지해야 oneshot canceled를 방지함
-        }
-    });
-
-    Ok((browser, handle))
+    Err(anyhow!("Chrome 실행에 실패했습니다."))
 }
 
 pub async fn backup_cookies(
