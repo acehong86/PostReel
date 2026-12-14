@@ -200,6 +200,7 @@ pub async fn launch_chrome(
     let mut builder = BrowserConfig::builder()
         .chrome_executable(exe)
         .user_data_dir(profile_dir)
+        .port(0)
         .window_size(1360, 920)
         .arg("--disable-blink-features=AutomationControlled")
         .arg("--no-first-run")
@@ -208,7 +209,9 @@ pub async fn launch_chrome(
         .arg("--password-store=basic")
         .arg("--disable-infobars");
 
-    if !headless {
+    if headless {
+        builder = builder.new_headless_mode();
+    } else {
         builder = builder.with_head();
     }
 
@@ -221,10 +224,8 @@ pub async fn launch_chrome(
         .map_err(|e| anyhow!("Chrome 실행 실패 (열려 있는 자동화 창이 있다면 닫고 다시 시도하세요): {}", e))?;
 
     let handle = tokio::spawn(async move {
-        while let Some(evt) = handler.next().await {
-            if evt.is_err() {
-                break;
-            }
+        while let Some(_evt) = handler.next().await {
+            // 최신 Chrome의 미지원 CDP 이벤트 파싱 오류(Err)를 무시하고 루프를 유지해야 oneshot canceled를 방지함
         }
     });
 
