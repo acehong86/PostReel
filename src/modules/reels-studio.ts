@@ -45,7 +45,7 @@ export const REEL_VOICES = [
   { id: 'Zephyr', label: '밝은 여성' },
 ];
 
-const TTS_MODELS = ['gemini-2.5-flash-preview-tts'];
+const TTS_MODELS = ['gemini-3.8-flash-lite-tts', 'gemini-3.8-flash-tts', 'gemini-3.5-flash-tts', 'gemini-2.5-flash-preview-tts'];
 const RISKY_WORDS = /오늘만|최저가|무조건|파격|역대급|100\s*%|전국\s*최고|마지막\s*기회/;
 const STOPWORDS = new Set([
   '후기', '리뷰', '안내', '소개', '정리', '포인트', '혜택', '최신', '고객', '꿀팁', '관리',

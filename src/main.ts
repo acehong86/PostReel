@@ -73,7 +73,7 @@ const DEFAULT_PROFILE: BlogProfile = {
 
 let appState: AppStateData = {
   geminiApiKey: '',
-  geminiModel: 'gemini-2.5-flash',
+  geminiModel: 'gemini-3.5-flash-lite',
   activeProfileId: 'default',
   publishTarget: 'naver',
   profiles: [{ ...DEFAULT_PROFILE }],
@@ -161,7 +161,7 @@ function syncProfileUI() {
 function syncSettingsForm() {
   const p = getActiveProfile();
   $<HTMLInputElement>('cfgApiKey').value = appState.geminiApiKey || '';
-  $<HTMLInputElement>('cfgModel').value = appState.geminiModel || 'gemini-2.5-flash';
+  $<HTMLInputElement>('cfgModel').value = appState.geminiModel || 'gemini-3.5-flash-lite';
   $<HTMLInputElement>('cfgNaverId').value = p.naverBlogId || '';
   $<HTMLInputElement>('cfgTistoryName').value = p.tistoryBlogName || '';
   $<HTMLInputElement>('cfgProfileName').value = p.profileName || '';
@@ -1186,7 +1186,7 @@ function bindEvents() {
   // 설정 저장 · 멀티 프로필 관리 · 문체 학습 · 로그인 연동
   $('btnSaveSettings').addEventListener('click', async () => {
     appState.geminiApiKey = $<HTMLInputElement>('cfgApiKey').value.trim();
-    appState.geminiModel = $<HTMLInputElement>('cfgModel').value.trim() || 'gemini-2.5-flash';
+    appState.geminiModel = $<HTMLInputElement>('cfgModel').value.trim() || 'gemini-3.5-flash-lite';
     const p = getActiveProfile();
     p.naverBlogId = $<HTMLInputElement>('cfgNaverId').value.trim();
     p.tistoryBlogName = $<HTMLInputElement>('cfgTistoryName').value.trim();

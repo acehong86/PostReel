@@ -68,7 +68,7 @@ impl Default for AppStateData {
     fn default() -> Self {
         Self {
             gemini_api_key: String::new(),
-            gemini_model: "gemini-2.5-flash".to_string(),
+            gemini_model: "gemini-3.5-flash-lite".to_string(),
             active_profile_id: "default".to_string(),
             publish_target: "naver".to_string(),
             profiles: vec![BlogProfile::default()],

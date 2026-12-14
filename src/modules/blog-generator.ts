@@ -3,10 +3,24 @@ import { tauriInvoke } from './types';
 import { buildBlogPrompt, buildStyleAnalysisPrompt } from './prompts';
 
 const PREFERRED_TEXT_MODELS = [
+  'gemini-3.8-flash',
+  'gemini-3.8-flash-lite',
+  'gemini-3.5-flash',
+  'gemini-3.5-flash-lite',
+  'gemini-3.0-flash',
   'gemini-2.5-flash',
-  'gemini-2.5-flash-lite',
-  'gemini-2.0-flash',
 ];
+
+function sortByNewestGemini(models: string[]): string[] {
+  const score = (name: string) => {
+    const m = name.match(/gemini-(\d+(?:\.\d+)?)/i);
+    const ver = m ? parseFloat(m[1]) : 0;
+    const isFlash = /flash/i.test(name) ? 0.05 : 0;
+    const isPreview = /preview|exp/i.test(name) ? -0.02 : 0;
+    return ver + isFlash + isPreview;
+  };
+  return models.slice().sort((a, b) => score(b) - score(a));
+}
 
 export async function resolveTextModels(apiKey: string, preferred?: string): Promise<string[]> {
   const base = preferred?.trim() ? [preferred.trim(), ...PREFERRED_TEXT_MODELS] : [...PREFERRED_TEXT_MODELS];
@@ -17,17 +31,20 @@ export async function resolveTextModels(apiKey: string, preferred?: string): Pro
     );
     if (!resp.ok) return unique;
     const data = await resp.json();
-    const avail: string[] = (data.models || [])
-      .filter(
-        (m: { name?: string; supportedGenerationMethods?: string[] }) =>
-          /gemini/i.test(m.name || '') &&
-          !/image|tts|embedding|aqa|vision/i.test(m.name || '') &&
-          (m.supportedGenerationMethods || []).includes('generateContent')
-      )
-      .map((m: { name: string }) => m.name.replace(/^models\//, ''));
+    const avail: string[] = sortByNewestGemini(
+      (data.models || [])
+        .filter(
+          (m: { name?: string; supportedGenerationMethods?: string[] }) =>
+            /gemini/i.test(m.name || '') &&
+            !/image|tts|embedding|aqa|vision|robotics|computer-use/i.test(m.name || '') &&
+            (m.supportedGenerationMethods || []).includes('generateContent')
+        )
+        .map((m: { name: string }) => m.name.replace(/^models\//, ''))
+    );
     const ordered = unique.filter((m) => avail.includes(m));
     const extras = avail.filter((m) => !ordered.includes(m) && /flash/i.test(m));
-    return ordered.length || extras.length ? [...ordered, ...extras].slice(0, 5) : unique;
+    const merged = [...ordered, ...extras];
+    return merged.length ? merged.slice(0, 8) : unique;
   } catch {
     return unique;
   }
@@ -277,52 +294,68 @@ export async function testGeminiConnection(
     }
 
     const listData = await listResp.json();
-    const avail: string[] = (listData.models || [])
-      .filter(
-        (m: { name?: string; supportedGenerationMethods?: string[] }) =>
-          /gemini/i.test(m.name || '') &&
-          !/image|tts|embedding|aqa|vision/i.test(m.name || '') &&
-          (m.supportedGenerationMethods || []).includes('generateContent')
-      )
-      .map((m: { name: string }) => m.name.replace(/^models\//, ''));
-
-    const candidate =
-      (preferredModel?.trim() && avail.includes(preferredModel.trim()) && preferredModel.trim()) ||
-      PREFERRED_TEXT_MODELS.find((m) => avail.includes(m)) ||
-      avail.find((m) => /flash/i.test(m)) ||
-      avail[0] ||
-      'gemini-2.5-flash';
-
-    // 2) 실제 생성 호출 테스트 (초경량 핑)
-    const pingResp = await fetch(
-      `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(candidate)}:generateContent?key=${encodeURIComponent(key)}`,
-      {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          contents: [{ parts: [{ text: 'Reply with OK only.' }] }],
-          generationConfig: { maxOutputTokens: 8, temperature: 0 },
-        }),
-      }
+    const avail: string[] = sortByNewestGemini(
+      (listData.models || [])
+        .filter(
+          (m: { name?: string; supportedGenerationMethods?: string[] }) =>
+            /gemini/i.test(m.name || '') &&
+            !/image|tts|embedding|aqa|vision|robotics|computer-use/i.test(m.name || '') &&
+            (m.supportedGenerationMethods || []).includes('generateContent')
+        )
+        .map((m: { name: string }) => m.name.replace(/^models\//, ''))
     );
 
-    const latencyMs = Math.round(performance.now() - t0);
-    if (!pingResp.ok) {
+    // 최신 3.x 우선 + 사용자 지정 모델 + 조회된 최신 flash 모델 순으로 자동 폴백 테스트
+    const prefList = Array.from(
+      new Set([
+        ...PREFERRED_TEXT_MODELS.filter((m) => avail.includes(m)),
+        ...avail.filter((m) => /flash/i.test(m)),
+        ...(preferredModel?.trim() && avail.includes(preferredModel.trim()) ? [preferredModel.trim()] : []),
+        ...avail,
+      ])
+    ).slice(0, 6);
+
+    const candidates = prefList.length ? prefList : ['gemini-3.5-flash-lite', 'gemini-3.8-flash'];
+    let lastModel = candidates[0];
+    let lastMsg = '';
+
+    for (const candidate of candidates) {
+      lastModel = candidate;
+      const pingResp = await fetch(
+        `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(candidate)}:generateContent?key=${encodeURIComponent(key)}`,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            contents: [{ parts: [{ text: 'Reply with OK only.' }] }],
+            generationConfig: { maxOutputTokens: 8, temperature: 0 },
+          }),
+        }
+      );
+
+      const latencyMs = Math.round(performance.now() - t0);
+      if (pingResp.ok) {
+        return {
+          ok: true,
+          model: candidate,
+          availableCount: avail.length,
+          latencyMs,
+          message: `연결 성공 (${candidate} · 사용 가능 모델 ${avail.length}개 · ${latencyMs}ms)`,
+        };
+      }
+
       const errBody = await pingResp.json().catch(() => ({}));
-      const rawMsg = errBody?.error?.message || `HTTP ${pingResp.status}`;
-      const friendly =
-        pingResp.status === 429
-          ? `키는 유효하지만 현재 할당량 제한(429) 상태입니다. (${candidate})`
-          : `모델 호출 실패(${candidate}): ${rawMsg}`;
-      return { ok: false, model: candidate, availableCount: avail.length, latencyMs, message: friendly };
+      lastMsg = errBody?.error?.message || `HTTP ${pingResp.status}`;
+      if (/API_KEY_INVALID|API key not valid/i.test(lastMsg)) break;
     }
 
+    const latencyMs = Math.round(performance.now() - t0);
     return {
-      ok: true,
-      model: candidate,
+      ok: false,
+      model: lastModel,
       availableCount: avail.length,
       latencyMs,
-      message: `연결 성공 (${candidate} · 사용 가능 모델 ${avail.length}개 · ${latencyMs}ms)`,
+      message: `모델 호출 실패(${lastModel}): ${lastMsg}`,
     };
   } catch (err) {
     return {

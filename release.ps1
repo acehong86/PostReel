@@ -24,8 +24,8 @@ npm run tauri build
 if ($LASTEXITCODE -ne 0) { throw "tauri build 실패" }
 
 $nsisDir = "$root\src-tauri\target\release\bundle\nsis"
-$exeFile = Get-ChildItem $nsisDir -Filter "*-setup.exe" | Select-Object -First 1
-$sigFile = Get-ChildItem $nsisDir -Filter "*-setup.exe.sig" | Select-Object -First 1
+$exeFile = Get-ChildItem $nsisDir -Filter "*$version*-setup.exe" | Select-Object -First 1
+$sigFile = Get-ChildItem $nsisDir -Filter "*$version*-setup.exe.sig" | Select-Object -First 1
 if (-not $exeFile -or -not $sigFile) {
   throw "NSIS 설치파일 또는 .sig 서명 파일을 찾을 수 없습니다."
 }
