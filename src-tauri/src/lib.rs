@@ -9,7 +9,7 @@ use publishers::{naver, tistory};
 use relay_server::{RelayManager, RelayPayload, RelayServerInfo};
 use storage::{AppStateData, BlogDraft, BlogDraftSummary};
 use style_learner::StyleSamplesResult;
-use tauri::{AppHandle, State};
+use tauri::{AppHandle, LogicalSize, Manager, State};
 
 #[tauri::command]
 fn load_app_state() -> Result<AppStateData, String> {
@@ -225,6 +225,23 @@ pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_updater::Builder::new().build())
         .plugin(tauri_plugin_process::init())
+        .setup(|app| {
+            if let Some(win) = app.get_webview_window("main") {
+                if let Ok(Some(monitor)) = win.current_monitor() {
+                    let scale = monitor.scale_factor().max(1.0);
+                    let phys = monitor.size();
+                    let logical_w = (phys.width as f64) / scale;
+                    let logical_h = (phys.height as f64) / scale;
+
+                    // 모니터 논리 해상도(DPI 배율 반영)에 맞춰 여유 있게 창 크기 자동 조절
+                    let target_w = (logical_w * 0.90).clamp(760.0, 1460.0);
+                    let target_h = ((logical_h - 48.0) * 0.92).clamp(560.0, 940.0);
+                    let _ = win.set_size(LogicalSize::new(target_w, target_h));
+                    let _ = win.center();
+                }
+            }
+            Ok(())
+        })
         .manage(RelayManager::default())
         .manage(PublishController::default())
         .invoke_handler(tauri::generate_handler![
