@@ -369,7 +369,7 @@
               <div class="divider"></div>
               <h3 class="sub-heading">앱 버전 및 자동 업데이트 (GitHub Releases)</h3>
               <div class="row-inline">
-                <span class="muted">현재 버전: <strong>v0.1.4</strong></span>
+                <span class="muted">현재 버전: <strong>v0.1.5</strong></span>
                 <button id="btnCheckUpdate" class="btn-outline compact" type="button">업데이트 확인</button>
               </div>
               <div id="updateStatus" class="status-pill idle">앱 실행 시 자동으로 새 버전을 확인합니다.</div>
@@ -526,6 +526,22 @@
         <div class="row-inline" style="justify-content:flex-end;margin-top:6px;">
           <button id="btnLaterUpdate" class="btn-outline compact" type="button">나중에</button>
           <button id="btnStartUpdate" class="btn-primary compact" type="button">지금 업데이트 및 재시작</button>
+        </div>
+      </div>
+    </div>
+
+    <!-- 발행 · 임시저장 완료 팝업 모달 -->
+    <div id="publishResultModal" class="modal-backdrop" style="display:none">
+      <div class="modal-card">
+        <div class="modal-header">
+          <h3 id="publishResultTitle">발행 완료</h3>
+          <button id="btnClosePublishResult" class="btn-ghost compact" type="button">닫기</button>
+        </div>
+        <div id="publishResultBadge" class="status-pill ok"></div>
+        <p id="publishResultDesc" class="view-desc" style="font-size:13.5px;color:var(--ink);line-height:1.6;"></p>
+        <div class="row-inline" style="justify-content:flex-end;margin-top:8px;">
+          <button id="btnOpenPublishedUrl" class="btn-outline compact" type="button" style="display:none">게시물 열기</button>
+          <button id="btnConfirmPublishResult" class="btn-primary compact" type="button">확인</button>
         </div>
       </div>
     </div>

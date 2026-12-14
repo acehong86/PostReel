@@ -217,6 +217,7 @@ pub async fn publish_to_tistory(
         Ok(res) => res,
         Err(err) => PublishResult {
             success: false,
+            manual_action_required: false,
             platform: "tistory".to_string(),
             mode: task.mode,
             post_url: None,
@@ -421,9 +422,12 @@ async fn publish_to_tistory_inner(
 
     // 5) 완료 버튼 → 공개/비공개 → 발행
     emit_log(app, "티스토리 발행 레이어 열기 및 발행 진행...");
-    let _ = page
-        .evaluate("() => { const b = document.querySelector('#publish-layer-btn'); if (b) b.click(); }")
-        .await;
+    let opened: bool = page
+        .evaluate("() => { const b = document.querySelector('#publish-layer-btn'); if (b) { b.click(); return true; } return false; }")
+        .await
+        .ok()
+        .and_then(|v| v.into_value().ok())
+        .unwrap_or(false);
     sleep(Duration::from_millis(900)).await;
 
     let vis_sel = if task.mode == "draft" || task.mode == "private" {
@@ -439,12 +443,36 @@ async fn publish_to_tistory_inner(
         .await;
     sleep(Duration::from_millis(400)).await;
 
-    let _ = page
-        .evaluate("() => { const b = document.querySelector('#publish-btn'); if (b) b.click(); }")
-        .await;
+    let clicked_pub: bool = if opened {
+        page.evaluate("() => { const b = document.querySelector('#publish-btn'); if (b) { b.click(); return true; } return false; }")
+            .await
+            .ok()
+            .and_then(|v| v.into_value().ok())
+            .unwrap_or(false)
+    } else {
+        false
+    };
     sleep(Duration::from_secs(3)).await;
 
+    let after_url = page.url().await.ok().flatten().unwrap_or_default();
+    let still_editing = after_url.contains("/manage/newpost");
     let _ = backup_cookies(&page, &dir, TISTORY_COOKIE_FILE, TISTORY_DOMAINS).await;
+
+    if !clicked_pub || still_editing {
+        emit_log(app, "티스토리 글 작성 완료 — 열려 있는 Chrome 창에서 [완료/발행] 버튼만 눌러 주세요.");
+        handle.abort();
+        std::mem::forget(browser);
+        return Ok(PublishResult {
+            success: true,
+            manual_action_required: true,
+            platform: "tistory".to_string(),
+            mode: task.mode.clone(),
+            post_url: Some(new_post_url),
+            message: "티스토리 글 작성은 모두 완료되었으나 자동 발행 완료가 확인되지 않아 Chrome 창을 열어 두었습니다. 열려 있는 창에서 [완료] → [발행] 버튼만 눌러 마무리해 주세요.".to_string(),
+            error: None,
+        });
+    }
+
     let _ = browser.close().await;
     handle.abort();
 
@@ -453,6 +481,7 @@ async fn publish_to_tistory_inner(
 
     Ok(PublishResult {
         success: true,
+        manual_action_required: false,
         platform: "tistory".to_string(),
         mode: task.mode.clone(),
         post_url: Some(blog_home),

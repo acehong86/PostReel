@@ -148,6 +148,7 @@ export interface LoginCheckResult {
 
 export interface PublishResult {
   success: boolean;
+  manualActionRequired?: boolean;
   platform: string;
   mode: string;
   postUrl: string | null;

@@ -1,6 +1,6 @@
 [package]
 name = "postreel"
-version = "0.1.4"
+version = "0.1.5"
 description = "전품목 자동블로그 작성 및 릴스 자동생성 스튜디오"
 authors = ["PostReel"]
 edition = "2021"

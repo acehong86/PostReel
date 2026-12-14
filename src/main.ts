@@ -601,6 +601,28 @@ async function handleCopyPost() {
   showToast('원고 전체 텍스트를 클립보드에 복사했습니다.');
 }
 
+let lastPublishedUrl = '';
+
+function showPublishResultPopup(opts: {
+  title: string;
+  badgeText: string;
+  badgeKind: 'ok' | 'err' | 'idle';
+  desc: string;
+  url?: string | null;
+}) {
+  $('publishResultTitle').textContent = opts.title;
+  const badge = $('publishResultBadge');
+  badge.className = `status-pill ${opts.badgeKind}`;
+  badge.textContent = opts.badgeText;
+  $('publishResultDesc').textContent = opts.desc;
+  lastPublishedUrl = opts.url || '';
+  const openBtn = $('btnOpenPublishedUrl');
+  openBtn.style.display = lastPublishedUrl && !lastPublishedUrl.includes('postwrite') && !lastPublishedUrl.includes('newpost')
+    ? 'inline-block'
+    : 'none';
+  $('publishResultModal').style.display = 'grid';
+}
+
 async function handlePublish(mode: 'publish' | 'draft') {
   if (!currentStoryboard) {
     showToast('발행할 원고가 없습니다. 먼저 원고를 생성해 주세요.');
@@ -630,6 +652,7 @@ async function handlePublish(mode: 'publish' | 'draft') {
   logBar.textContent = '자동 발행 엔진 준비 중...';
   $('btnCancelPublish').style.display = 'inline-block';
 
+  const results: PublishResult[] = [];
   try {
     for (const pf of platforms) {
       const task = {
@@ -659,16 +682,38 @@ async function handlePublish(mode: 'publish' | 'draft') {
       const cmd = pf === 'naver' ? 'publish_naver_post' : 'publish_tistory_post';
       const result = await tauriInvoke<PublishResult>(cmd, { task });
       if (result.success) {
+        results.push(result);
         logBar.textContent = result.message + (result.postUrl ? ` (${result.postUrl})` : '');
-        showToast(result.message);
       } else {
         throw new Error(result.error || result.message);
       }
     }
+
+    const needManual = results.some((r) => r.manualActionRequired);
+    const firstUrl = results.find((r) => r.postUrl)?.postUrl || null;
+    const summaryText = results.map((r) => r.message).join('\n');
+    showPublishResultPopup({
+      title: needManual
+        ? '글 작성 완료 — Chrome 창에서 버튼만 눌러 주세요'
+        : mode === 'draft'
+          ? '임시저장 / 비공개 발행 완료'
+          : '블로그 자동 발행 완료',
+      badgeText: needManual
+        ? 'Chrome 창 유지됨 (수동 버튼 클릭 대기)'
+        : `${platforms.map((p) => (p === 'naver' ? '네이버 블로그' : '티스토리')).join(' + ')} 처리 완료`,
+      badgeKind: needManual ? 'idle' : 'ok',
+      desc: summaryText,
+      url: firstUrl,
+    });
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
     logBar.textContent = `발행 오류: ${msg}`;
-    showToast(`발행 오류: ${msg}`);
+    showPublishResultPopup({
+      title: '발행 중 오류 발생',
+      badgeText: '오류 확인 필요',
+      badgeKind: 'err',
+      desc: msg,
+    });
   } finally {
     $('btnCancelPublish').style.display = 'none';
   }
@@ -1014,6 +1059,21 @@ function bindEvents() {
   $('btnCancelPublish').addEventListener('click', () => {
     tauriInvoke('cancel_publish').catch(() => {});
     showToast('발행 중단 요청을 보냈습니다.');
+  });
+
+  // 발행 결과 팝업 닫기 / 게시물 열기
+  const closePublishPopup = () => {
+    $('publishResultModal').style.display = 'none';
+  };
+  $('btnClosePublishResult').addEventListener('click', closePublishPopup);
+  $('btnConfirmPublishResult').addEventListener('click', closePublishPopup);
+  $('btnOpenPublishedUrl').addEventListener('click', async () => {
+    if (!lastPublishedUrl) return;
+    if (isTauriEnv()) {
+      await tauriInvoke('open_external_url', { url: lastPublishedUrl }).catch(() => {});
+    } else {
+      window.open(lastPublishedUrl, '_blank', 'noopener');
+    }
   });
 
   // 임시저장함 & 모바일 릴레이 모달

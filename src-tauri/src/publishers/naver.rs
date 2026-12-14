@@ -368,6 +368,7 @@ pub async fn publish_to_naver(
         Ok(res) => res,
         Err(err) => PublishResult {
             success: false,
+            manual_action_required: false,
             platform: "naver".to_string(),
             mode: task.mode,
             post_url: None,
@@ -579,22 +580,109 @@ async fn publish_to_naver_inner(
     // 8) 발행 또는 임시저장
     let is_draft = task.mode == "draft";
     if is_draft {
-        emit_log(app, "네이버 임시저장 버튼 클릭 중...");
-        let _ = page
+        emit_log(app, "네이버 임시저장 버튼 탐색 및 클릭 중...");
+        // 클릭 전 임시저장 카운트 읽기
+        let before_count: i64 = page
             .evaluate(
                 r#"(() => {
-                    const btn = document.querySelector('button.save_btn__bzc5B, button[class*="save_btn"]');
-                    if (btn) btn.click();
+                    const cnt = document.querySelector('.save_btn__bzc5B .num, button[class*="save_btn"] span, .se-save-count');
+                    const m = cnt ? (cnt.textContent || '').match(/\d+/) : null;
+                    return m ? parseInt(m[0], 10) : -1;
                 })()"#,
             )
-            .await;
-        sleep(Duration::from_secs(2)).await;
+            .await
+            .ok()
+            .and_then(|v| v.into_value().ok())
+            .unwrap_or(-1);
+
+        // 다중 셀렉터 + 상단 헤더의 '저장' 텍스트 버튼 정밀 탐색
+        let clicked: bool = page
+            .evaluate(
+                r#"(() => {
+                    const sels = [
+                        'button.save_btn__bzc5B',
+                        'button[class*="save_btn"]:not([class*="save_list"])',
+                        'button[data-click-area*="save"]'
+                    ];
+                    for (const s of sels) {
+                        const el = document.querySelector(s);
+                        if (el && el.offsetParent !== null) {
+                            el.click();
+                            return true;
+                        }
+                    }
+                    const btns = Array.from(document.querySelectorAll('header button, .header button, [class*="header"] button, button'));
+                    const target = btns.find(b => {
+                        if (b.offsetParent === null) return false;
+                        const rect = b.getBoundingClientRect();
+                        if (rect.top > 140) return false;
+                        const txt = (b.textContent || '').replace(/\d+/g, '').replace(/\s+/g, '').trim();
+                        return txt === '저장' || txt === '임시저장';
+                    });
+                    if (target) {
+                        target.click();
+                        return true;
+                    }
+                    return false;
+                })()"#,
+            )
+            .await
+            .ok()
+            .and_then(|v| v.into_value().ok())
+            .unwrap_or(false);
+
+        let mut confirmed = false;
+        if clicked {
+            for _ in 0..8 {
+                sleep(Duration::from_millis(450)).await;
+                let ok: bool = page
+                    .evaluate(format!(
+                        r#"(() => {{
+                            const bodyText = document.body ? (document.body.innerText || '') : '';
+                            if (bodyText.includes('저장되었습니다') || bodyText.includes('임시저장 완료')) return true;
+                            const cnt = document.querySelector('.save_btn__bzc5B .num, button[class*="save_btn"] span, .se-save-count');
+                            const m = cnt ? (cnt.textContent || '').match(/\d+/) : null;
+                            const now = m ? parseInt(m[0], 10) : -1;
+                            if ({} >= 0 && now > {}) return true;
+                            return false;
+                        }})()"#,
+                        before_count, before_count
+                    ))
+                    .await
+                    .ok()
+                    .and_then(|v| v.into_value().ok())
+                    .unwrap_or(false);
+                if ok {
+                    confirmed = true;
+                    break;
+                }
+            }
+        }
+
         let _ = backup_cookies(&page, &dir, NAVER_COOKIE_FILE, NAVER_DOMAINS).await;
-        emit_log(app, "네이버 임시저장이 완료되었습니다.");
+
+        if !clicked || !confirmed {
+            // 임시저장이 확실히 확인되지 않으면 작성된 글을 날리지 않도록 Chrome 창을 닫지 않고 유지!
+            emit_log(app, "글 작성 완료 — 열려 있는 Chrome 창에서 [저장] 또는 [발행] 버튼을 직접 눌러 주세요.");
+            handle.abort();
+            std::mem::forget(browser);
+            return Ok(PublishResult {
+                success: true,
+                manual_action_required: true,
+                platform: "naver".to_string(),
+                mode: "draft".to_string(),
+                post_url: Some(write_url),
+                message: "글 작성은 모두 완료되었으나 자동 임시저장 확인이 되지 않아 Chrome 창을 열어 두었습니다. 열려 있는 창 우측 상단의 [저장] 또는 [발행] 버튼만 눌러 마무리해 주세요.".to_string(),
+                error: None,
+            });
+        }
+
+        emit_log(app, "네이버 임시저장이 확인되었습니다.");
         let _ = browser.close().await;
         handle.abort();
         return Ok(PublishResult {
             success: true,
+            manual_action_required: false,
             platform: "naver".to_string(),
             mode: "draft".to_string(),
             post_url: Some(write_url),
@@ -605,18 +693,25 @@ async fn publish_to_naver_inner(
 
     // 공개 발행 레이어 열기
     emit_log(app, "발행 설정 및 해시태그 입력 중...");
-    let _ = page
+    let opened_layer: bool = page
         .evaluate(
             r#"(() => {
                 const btn = document.querySelector('button.publish_btn__m9KHH, button[class*="publish_btn"], button.publish_btn');
-                if (btn) btn.click();
+                if (btn) { btn.click(); return true; }
+                const btns = Array.from(document.querySelectorAll('header button, button'));
+                const pub = btns.find(b => b.offsetParent !== null && (b.textContent || '').trim() === '발행');
+                if (pub) { pub.click(); return true; }
+                return false;
             })()"#,
         )
-        .await;
+        .await
+        .ok()
+        .and_then(|v| v.into_value().ok())
+        .unwrap_or(false);
     sleep(Duration::from_millis(1200)).await;
 
     // 해시태그 입력
-    if !task.hashtags.is_empty() {
+    if opened_layer && !task.hashtags.is_empty() {
         let _ = page
             .evaluate(
                 r#"(() => {
@@ -637,8 +732,8 @@ async fn publish_to_naver_inner(
 
     // 최종 발행 버튼 클릭
     emit_log(app, "최종 발행 버튼 클릭 중...");
-    let _ = page
-        .evaluate(
+    let pub_clicked: bool = if opened_layer {
+        page.evaluate(
             r#"(() => {
                 const sels = [
                     'button.confirm_btn__WEaBq',
@@ -647,34 +742,60 @@ async fn publish_to_naver_inner(
                 ];
                 for (const s of sels) {
                     const b = document.querySelector(s);
-                    if (b) { b.click(); return true; }
+                    if (b && b.offsetParent !== null) { b.click(); return true; }
                 }
                 const btns = Array.from(document.querySelectorAll('button'));
-                const pub = btns.reverse().find(b => (b.textContent || '').trim() === '발행');
+                const pub = btns.reverse().find(b => b.offsetParent !== null && (b.textContent || '').trim() === '발행');
                 if (pub) { pub.click(); return true; }
                 return false;
             })()"#,
         )
-        .await;
+        .await
+        .ok()
+        .and_then(|v| v.into_value().ok())
+        .unwrap_or(false)
+    } else {
+        false
+    };
 
     // 발행 완료 URL 이동 대기 (최대 15초)
     let mut final_url = None;
-    for _ in 0..30 {
-        sleep(Duration::from_millis(500)).await;
-        let u = page.url().await.ok().flatten().unwrap_or_default();
-        if !u.contains("postwrite") && u.contains("blog.naver.com") {
-            final_url = Some(u);
-            break;
+    if pub_clicked {
+        for _ in 0..30 {
+            sleep(Duration::from_millis(500)).await;
+            let u = page.url().await.ok().flatten().unwrap_or_default();
+            if !u.contains("postwrite") && u.contains("blog.naver.com") {
+                final_url = Some(u);
+                break;
+            }
         }
     }
 
     let _ = backup_cookies(&page, &dir, NAVER_COOKIE_FILE, NAVER_DOMAINS).await;
+
+    if final_url.is_none() {
+        // 발행 완료 URL 이동이 확인되지 않으면 작성된 글을 보존하기 위해 Chrome 창을 열어 둔 채 안내!
+        emit_log(app, "글 작성 완료 — 열려 있는 Chrome 창에서 [발행] 버튼만 눌러 마무리해 주세요.");
+        handle.abort();
+        std::mem::forget(browser);
+        return Ok(PublishResult {
+            success: true,
+            manual_action_required: true,
+            platform: "naver".to_string(),
+            mode: "publish".to_string(),
+            post_url: Some(write_url),
+            message: "글 작성은 모두 완료되었으나 최종 발행 확인이 되지 않아 Chrome 창을 열어 두었습니다. 열려 있는 창에서 [발행] 버튼만 눌러 마무리해 주세요.".to_string(),
+            error: None,
+        });
+    }
+
     let _ = browser.close().await;
     handle.abort();
 
     emit_log(app, "네이버 블로그 발행이 완료되었습니다.");
     Ok(PublishResult {
         success: true,
+        manual_action_required: false,
         platform: "naver".to_string(),
         mode: "publish".to_string(),
         post_url: final_url,

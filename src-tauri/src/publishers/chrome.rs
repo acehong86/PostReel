@@ -70,6 +70,7 @@ pub struct PublishTask {
 #[serde(rename_all = "camelCase")]
 pub struct PublishResult {
     pub success: bool,
+    pub manual_action_required: bool,
     pub platform: String,
     pub mode: String,
     pub post_url: Option<String>,
