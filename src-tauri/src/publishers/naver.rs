@@ -156,12 +156,96 @@ async fn upload_images_to_naver(page: &Page, files: &[PathBuf]) -> Result<()> {
     Ok(())
 }
 
+fn is_reserved_naver_segment(seg: &str) -> bool {
+    let lower = seg.to_lowercase();
+    let base = lower.split('.').next().unwrap_or(&lower);
+    matches!(
+        base,
+        "" | "bloghome"
+            | "myblog"
+            | "postlist"
+            | "postview"
+            | "postwrite"
+            | "postwriteform"
+            | "nblogtop"
+            | "buddylist"
+            | "themepost"
+            | "recommendation"
+            | "section"
+            | "search"
+            | "prologue"
+            | "manage"
+            | "admin"
+    )
+}
+
+fn extract_blog_id_from_url(url_str: &str) -> Option<String> {
+    let parsed = url::Url::parse(url_str).ok()?;
+    let host = parsed.host_str()?.to_lowercase();
+    // 쿼리 파라미터 blogId 우선 확인
+    for (k, v) in parsed.query_pairs() {
+        if k.eq_ignore_ascii_case("blogId") {
+            let cand = v.trim();
+            if !cand.is_empty() && !is_reserved_naver_segment(cand) {
+                return Some(cand.to_string());
+            }
+        }
+    }
+    // section.blog.naver.com 의 경로(BlogHome 등)는 제외하고 blog.naver.com / m.blog.naver.com 만 허용
+    if host == "blog.naver.com" || host == "m.blog.naver.com" {
+        if let Some(seg) = parsed.path_segments().and_then(|mut s| s.next()) {
+            let clean = seg.trim();
+            if !clean.is_empty() && !clean.contains('.') && !is_reserved_naver_segment(clean) {
+                return Some(clean.to_string());
+            }
+        }
+    }
+    None
+}
+
+async fn detect_naver_blog_id(page: &Page) -> Option<String> {
+    // 1) MyBlog.naver 로 이동하면 네이버가 https://blog.naver.com/{실제아이디} 로 리다이렉트
+    let _ = page.goto("https://blog.naver.com/MyBlog.naver").await;
+    for _ in 0..8 {
+        sleep(Duration::from_millis(400)).await;
+        let cur = page.url().await.ok().flatten().unwrap_or_default();
+        if let Some(id) = extract_blog_id_from_url(&cur) {
+            return Some(id);
+        }
+    }
+    // 2) 페이지 DOM 내 blogId 파라미터 / 내 블로그 링크 폴백
+    if let Ok(val) = page
+        .evaluate(
+            r#"(() => {
+                const links = Array.from(document.querySelectorAll('a[href]')).map(a => a.href);
+                for (const href of links) {
+                    const q = href.match(/[?&]blogId=([A-Za-z0-9_-]{3,40})/i);
+                    if (q) return q[1];
+                }
+                if (typeof window.blogId === 'string' && window.blogId) return window.blogId;
+                return '';
+            })()"#,
+        )
+        .await
+    {
+        if let Ok(s) = val.into_value::<String>() {
+            let trimmed = s.trim();
+            if !trimmed.is_empty() && !is_reserved_naver_segment(trimmed) {
+                return Some(trimmed.to_string());
+            }
+        }
+    }
+    None
+}
+
 pub async fn open_naver_login_window(profile_id: &str) -> Result<LoginCheckResult> {
     let dir = profile_dir_for("naver", profile_id)?;
     let (mut browser, handle) = launch_chrome(&dir, false).await?;
-    let page = browser.new_page("https://nid.naver.com/nidlogin.login").await?;
+    let page = browser.new_page("about:blank").await?;
     let _ = restore_cookies(&page, &dir, NAVER_COOKIE_FILE).await;
-    let _ = page.goto("https://nid.naver.com/nidlogin.login?url=https%3A%2F%2Fblog.naver.com%2F").await;
+    let _ = page
+        .goto("https://nid.naver.com/nidlogin.login?url=https%3A%2F%2Fblog.naver.com%2FMyBlog.naver")
+        .await;
 
     // 최대 3분간 사용자가 직접 로그인 완료할 때까지 대기
     let mut logged_in = false;
@@ -170,29 +254,14 @@ pub async fn open_naver_login_window(profile_id: &str) -> Result<LoginCheckResul
     for _ in 0..180 {
         sleep(Duration::from_secs(1)).await;
         let url_str = page.url().await.ok().flatten().unwrap_or_default();
+        if url_str.is_empty() {
+            break;
+        }
         if url_str.contains("blog.naver.com") && !url_str.contains("nidlogin") {
             logged_in = true;
-            // 블로그 ID 추출 시도
-            if let Ok(val) = page
-                .evaluate(
-                    r#"(() => {
-                        const m = location.href.match(/blog\.naver\.com\/([A-Za-z0-9_-]+)/);
-                        if (m && !['PostList.naver','MyBlog.naver'].includes(m[1])) return m[1];
-                        const a = document.querySelector('a[href*="blog.naver.com/"]');
-                        if (a) {
-                            const m2 = a.href.match(/blog\.naver\.com\/([A-Za-z0-9_-]+)/);
-                            if (m2) return m2[1];
-                        }
-                        return '';
-                    })()"#,
-                )
-                .await
-            {
-                if let Ok(s) = val.into_value::<String>() {
-                    if !s.is_empty() {
-                        account_id = Some(s);
-                    }
-                }
+            account_id = extract_blog_id_from_url(&url_str);
+            if account_id.is_none() {
+                account_id = detect_naver_blog_id(&page).await;
             }
             let _ = backup_cookies(&page, &dir, NAVER_COOKIE_FILE, NAVER_DOMAINS).await;
             break;
@@ -232,20 +301,13 @@ pub async fn check_naver_login(
     let (mut browser, handle) = launch_chrome(&dir, true).await?;
     let page = browser.new_page("https://www.naver.com").await?;
     let _ = restore_cookies(&page, &dir, NAVER_COOKIE_FILE).await;
-    let _ = page.goto("https://blog.naver.com/MyBlog.naver").await;
-    sleep(Duration::from_secs(2)).await;
+    let account_id = detect_naver_blog_id(&page).await;
 
     let url_str = page.url().await.ok().flatten().unwrap_or_default();
-    let logged_in = url_str.contains("blog.naver.com") && !url_str.contains("nidlogin");
-    let mut account_id: Option<String> = None;
+    let logged_in = (url_str.contains("blog.naver.com") && !url_str.contains("nidlogin"))
+        || account_id.is_some();
 
     if logged_in {
-        if let Some(rest) = url_str.split("blog.naver.com/").nth(1) {
-            let cand = rest.split(['/', '?', '#']).next().unwrap_or("");
-            if !cand.is_empty() && !cand.eq_ignore_ascii_case("MyBlog.naver") {
-                account_id = Some(cand.to_string());
-            }
-        }
         let _ = backup_cookies(&page, &dir, NAVER_COOKIE_FILE, NAVER_DOMAINS).await;
     }
 
@@ -254,7 +316,7 @@ pub async fn check_naver_login(
 
     let expected = expected_blog_id
         .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty());
+        .filter(|s| !s.is_empty() && !is_reserved_naver_segment(s));
 
     let (final_ok, message) = if !logged_in {
         (

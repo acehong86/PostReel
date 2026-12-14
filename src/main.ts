@@ -1421,7 +1421,7 @@ function bindEvents() {
         profileId: getActiveProfile().id,
         expectedBlogId: expectedBlogId || null,
       });
-      if (res.accountId && !expectedBlogId) {
+      if (res.accountId && (!expectedBlogId || /^BlogHome$/i.test(expectedBlogId))) {
         $<HTMLInputElement>('cfgNaverId').value = res.accountId;
         getActiveProfile().naverBlogId = res.accountId;
         await persistState();
