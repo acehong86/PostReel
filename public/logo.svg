@@ -1,0 +1,13 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 180 164" fill="none">
+  <!-- Left Back Blog Card (Navy Charcoal for Light Backgrounds) -->
+  <rect x="6" y="34" width="96" height="98" rx="18" fill="#0D1526"/>
+  <!-- Blog Text Lines (Sky Blue) -->
+  <rect x="23" y="61" width="44" height="10" rx="5" fill="#38BDF8"/>
+  <rect x="23" y="81" width="30" height="10" rx="5" fill="#38BDF8"/>
+  <!-- Right Front 9:16 Reel Card Top Layer (Sky Blue) -->
+  <rect x="80" y="9" width="92" height="136" rx="18" fill="#38BDF8"/>
+  <!-- Right Front 9:16 Reel Card Main Body (Sapphire Blue) -->
+  <rect x="80" y="20" width="92" height="137" rx="18" fill="#2563EB"/>
+  <!-- Rounded Play Triangle (Pure White) -->
+  <path d="M112 68.5C112 64.65 116.17 62.25 119.5 64.18L148.5 81.18C151.83 83.1 151.83 87.9 148.5 89.82L119.5 106.82C116.17 108.75 112 106.35 112 102.5V68.5Z" fill="#FFFFFF"/>
+</svg>

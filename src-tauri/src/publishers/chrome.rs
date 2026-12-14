@@ -1,0 +1,317 @@
+use anyhow::{anyhow, Result};
+use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
+use chromiumoxide::browser::{Browser, BrowserConfig};
+use chromiumoxide::cdp::browser_protocol::network::{CookieParam, GetCookiesParams, SetCookiesParams};
+use chromiumoxide::Page;
+use futures::StreamExt;
+use serde::{Deserialize, Serialize};
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use tokio::task::JoinHandle;
+
+use crate::storage::app_data_dir;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PublishPhoto {
+    pub data_url: String,
+    pub mime_type: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PublishQa {
+    pub question: String,
+    pub answer: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PublishSection {
+    pub subtitle: String,
+    pub paragraphs: Vec<String>,
+    pub photo_indices: Vec<usize>,
+    pub photo_layout: Option<String>, // "stack" | "collage" | "slide"
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PublishTask {
+    pub profile_id: String,
+    pub blog_id: String,        // 네이버 ID 또는 티스토리 블로그명
+    pub mode: String,           // "publish" | "draft" | "private"
+    pub category_name: Option<String>,
+    pub title: String,
+    pub intro_paragraphs: Vec<String>,
+    pub spec_summary: Vec<String>,
+    pub sections: Vec<PublishSection>,
+    pub qa_list: Vec<PublishQa>,
+    pub closing_paragraphs: Vec<String>,
+    pub hashtags: Vec<String>,
+    pub photos: Vec<PublishPhoto>,
+    pub card_image_data_url: Option<String>,
+    pub author_footer: Option<String>,
+    pub contact_link: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PublishResult {
+    pub success: bool,
+    pub platform: String,
+    pub mode: String,
+    pub post_url: Option<String>,
+    pub message: String,
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LoginCheckResult {
+    pub logged_in: bool,
+    pub account_id: Option<String>,
+    pub blogs: Vec<String>,
+    pub message: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct SavedCookie {
+    name: String,
+    value: String,
+    domain: String,
+    path: String,
+    expires: f64,
+    http_only: bool,
+    secure: bool,
+}
+
+pub struct PublishController {
+    pub cancel_flag: Arc<AtomicBool>,
+}
+
+impl Default for PublishController {
+    fn default() -> Self {
+        Self {
+            cancel_flag: Arc::new(AtomicBool::new(false)),
+        }
+    }
+}
+
+impl PublishController {
+    pub fn reset(&self) {
+        self.cancel_flag.store(false, Ordering::SeqCst);
+    }
+    pub fn cancel(&self) {
+        self.cancel_flag.store(true, Ordering::SeqCst);
+    }
+    pub fn is_cancelled(&self) -> bool {
+        self.cancel_flag.load(Ordering::SeqCst)
+    }
+}
+
+pub fn find_chrome_exe() -> Result<PathBuf> {
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    #[cfg(target_os = "windows")]
+    {
+        if let Ok(local_app) = std::env::var("LOCALAPPDATA") {
+            candidates.push(PathBuf::from(format!(
+                "{}\\Google\\Chrome\\Application\\chrome.exe",
+                local_app
+            )));
+        }
+        candidates.push(PathBuf::from(
+            "C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe",
+        ));
+        candidates.push(PathBuf::from(
+            "C:\\Program Files (x86)\\Google\\Chrome\\Application\\chrome.exe",
+        ));
+        candidates.push(PathBuf::from(
+            "C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe",
+        ));
+        candidates.push(PathBuf::from(
+            "C:\\Program Files\\Microsoft\\Edge\\Application\\msedge.exe",
+        ));
+    }
+    #[cfg(target_os = "macos")]
+    {
+        candidates.push(PathBuf::from(
+            "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+        ));
+        candidates.push(PathBuf::from(
+            "/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge",
+        ));
+        candidates.push(PathBuf::from(
+            "/Applications/Brave Browser.app/Contents/MacOS/Brave Browser",
+        ));
+    }
+    #[cfg(target_os = "linux")]
+    {
+        candidates.push(PathBuf::from("/usr/bin/google-chrome"));
+        candidates.push(PathBuf::from("/usr/bin/chromium"));
+        candidates.push(PathBuf::from("/usr/bin/chromium-browser"));
+    }
+
+    for c in candidates {
+        if c.exists() {
+            return Ok(c);
+        }
+    }
+    Err(anyhow!(
+        "설치된 Google Chrome 또는 Microsoft Edge 브라우저를 찾을 수 없습니다."
+    ))
+}
+
+pub fn profile_dir_for(platform: &str, profile_id: &str) -> Result<PathBuf> {
+    let safe_id: String = profile_id
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+        .collect();
+    let safe_id = if safe_id.is_empty() {
+        "default".to_string()
+    } else {
+        safe_id
+    };
+    let dir = app_data_dir()?
+        .join("chrome-profiles")
+        .join(platform)
+        .join(safe_id);
+    fs::create_dir_all(&dir)?;
+    Ok(dir)
+}
+
+pub fn clean_singleton_locks(profile_dir: &Path) {
+    for name in ["SingletonLock", "SingletonCookie", "SingletonSocket"] {
+        let p = profile_dir.join(name);
+        if p.exists() {
+            let _ = fs::remove_file(p);
+        }
+    }
+}
+
+pub async fn launch_chrome(
+    profile_dir: &Path,
+    headless: bool,
+) -> Result<(Browser, JoinHandle<()>)> {
+    let exe = find_chrome_exe()?;
+    clean_singleton_locks(profile_dir);
+
+    let mut builder = BrowserConfig::builder()
+        .chrome_executable(exe)
+        .user_data_dir(profile_dir)
+        .window_size(1360, 920)
+        .arg("--disable-blink-features=AutomationControlled")
+        .arg("--no-first-run")
+        .arg("--no-default-browser-check")
+        .arg("--no-service-autorun")
+        .arg("--password-store=basic")
+        .arg("--disable-infobars");
+
+    if !headless {
+        builder = builder.with_head();
+    }
+
+    let config = builder
+        .build()
+        .map_err(|e| anyhow!("Chrome 실행 설정 생성 실패: {}", e))?;
+
+    let (browser, mut handler) = Browser::launch(config)
+        .await
+        .map_err(|e| anyhow!("Chrome 실행 실패 (열려 있는 자동화 창이 있다면 닫고 다시 시도하세요): {}", e))?;
+
+    let handle = tokio::spawn(async move {
+        while let Some(evt) = handler.next().await {
+            if evt.is_err() {
+                break;
+            }
+        }
+    });
+
+    Ok((browser, handle))
+}
+
+pub async fn backup_cookies(
+    page: &Page,
+    profile_dir: &Path,
+    file_name: &str,
+    domain_patterns: &[&str],
+) -> Result<usize> {
+    let resp = page.execute(GetCookiesParams::default()).await?;
+    let now_sec = chrono::Utc::now().timestamp() as f64;
+    let keep_until = now_sec + 30.0 * 86400.0;
+
+    let mut saved = Vec::new();
+    for c in resp.result.cookies {
+        let d = c.domain.to_lowercase();
+        if !domain_patterns.iter().any(|p| d.ends_with(p)) {
+            continue;
+        }
+        let exp = if c.expires <= 0.0 { keep_until } else { c.expires };
+        if exp <= now_sec {
+            continue;
+        }
+        saved.push(SavedCookie {
+            name: c.name,
+            value: c.value,
+            domain: c.domain,
+            path: c.path,
+            expires: exp,
+            http_only: c.http_only,
+            secure: c.secure,
+        });
+    }
+
+    let path = profile_dir.join(file_name);
+    fs::write(path, serde_json::to_string(&saved)?)?;
+    Ok(saved.len())
+}
+
+pub async fn restore_cookies(page: &Page, profile_dir: &Path, file_name: &str) -> Result<usize> {
+    let path = profile_dir.join(file_name);
+    if !path.exists() {
+        return Ok(0);
+    }
+    let raw = fs::read_to_string(&path)?;
+    let list: Vec<SavedCookie> = serde_json::from_str(&raw).unwrap_or_default();
+    let now_sec = chrono::Utc::now().timestamp() as f64;
+
+    let params: Vec<CookieParam> = list
+        .into_iter()
+        .filter(|c| c.expires > now_sec)
+        .map(|c| {
+            CookieParam::builder()
+                .name(c.name)
+                .value(c.value)
+                .domain(c.domain)
+                .path(c.path)
+                .http_only(c.http_only)
+                .secure(c.secure)
+                .build()
+                .unwrap()
+        })
+        .collect();
+
+    let count = params.len();
+    if count > 0 {
+        let _ = page.execute(SetCookiesParams::new(params)).await;
+    }
+    Ok(count)
+}
+
+pub fn decode_data_url_to_temp_file(data_url: &str, temp_dir: &Path, idx: usize) -> Result<PathBuf> {
+    let (meta, b64) = data_url
+        .split_once(',')
+        .ok_or_else(|| anyhow!("잘못된 이미지 데이터 형식입니다."))?;
+    let ext = if meta.contains("image/png") {
+        "png"
+    } else if meta.contains("image/webp") {
+        "webp"
+    } else {
+        "jpg"
+    };
+    let bytes = BASE64.decode(b64.trim())?;
+    let path = temp_dir.join(format!("postreel_img_{:02}.{}", idx, ext));
+    fs::write(&path, bytes)?;
+    Ok(path)
+}

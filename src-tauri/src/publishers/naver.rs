@@ -1,0 +1,608 @@
+use anyhow::{anyhow, Result};
+use chromiumoxide::cdp::browser_protocol::dom::{
+    GetDocumentParams, QuerySelectorParams, SetFileInputFilesParams,
+};
+use chromiumoxide::cdp::browser_protocol::input::{
+    DispatchKeyEventParams, DispatchKeyEventType, InsertTextParams,
+};
+use chromiumoxide::Page;
+use std::path::PathBuf;
+use std::time::Duration;
+use tauri::{AppHandle, Emitter};
+use tokio::time::sleep;
+
+use super::chrome::{
+    backup_cookies, decode_data_url_to_temp_file, launch_chrome, profile_dir_for, restore_cookies,
+    LoginCheckResult, PublishController, PublishResult, PublishTask,
+};
+
+const NAVER_COOKIE_FILE: &str = ".naver_cookies.json";
+const NAVER_DOMAINS: &[&str] = &["naver.com"];
+
+fn emit_log(app: &AppHandle, msg: impl Into<String>) {
+    let text = msg.into();
+    let _ = app.emit("publish-log", &text);
+}
+
+async fn insert_text_cdp(page: &Page, text: &str) -> Result<()> {
+    for (i, line) in text.split('\n').enumerate() {
+        if i > 0 {
+            press_enter(page).await?;
+        }
+        if !line.is_empty() {
+            page.execute(InsertTextParams::new(line)).await?;
+            sleep(Duration::from_millis(25)).await;
+        }
+    }
+    Ok(())
+}
+
+async fn press_enter(page: &Page) -> Result<()> {
+    let down = DispatchKeyEventParams::builder()
+        .r#type(DispatchKeyEventType::KeyDown)
+        .key("Enter")
+        .code("Enter")
+        .windows_virtual_key_code(13)
+        .native_virtual_key_code(13)
+        .build()
+        .map_err(|e| anyhow!("{}", e))?;
+    let up = DispatchKeyEventParams::builder()
+        .r#type(DispatchKeyEventType::KeyUp)
+        .key("Enter")
+        .code("Enter")
+        .windows_virtual_key_code(13)
+        .native_virtual_key_code(13)
+        .build()
+        .map_err(|e| anyhow!("{}", e))?;
+    page.execute(down).await?;
+    page.execute(up).await?;
+    sleep(Duration::from_millis(45)).await;
+    Ok(())
+}
+
+async fn dismiss_editor_popups(page: &Page) {
+    let js = r#"(() => {
+        const sels = [
+            '.se-popup-WriteDraft .se-popup-button-cancel',
+            '.se-popup-alert-confirm .se-popup-button-cancel',
+            '.se-popup-button-cancel',
+            '.se-popup-close-button',
+            '.se-help-panel-close-button'
+        ];
+        for (const s of sels) {
+            document.querySelectorAll(s).forEach(el => { try { el.click(); } catch(_) {} });
+        }
+    })()"#;
+    let _ = page.evaluate(js).await;
+    sleep(Duration::from_millis(350)).await;
+}
+
+async fn upload_images_to_naver(page: &Page, files: &[PathBuf]) -> Result<()> {
+    if files.is_empty() {
+        return Ok(());
+    }
+
+    // 1) 이미지 툴바 버튼 클릭 (hidden input[type="file"] 생성 유도)
+    let _ = page
+        .evaluate(
+            r#"(() => {
+                const btn = document.querySelector('button.se-image-toolbar-button, button[data-name="image"]');
+                if (btn) btn.click();
+            })()"#,
+        )
+        .await;
+    sleep(Duration::from_millis(500)).await;
+
+    // 2) DOM에서 input[type="file"] 찾기
+    let doc = page
+        .execute(GetDocumentParams::builder().depth(-1).build())
+        .await?;
+    let q = page
+        .execute(QuerySelectorParams::new(
+            doc.result.root.node_id,
+            "input[type='file'][accept*='image'], input[type='file']",
+        ))
+        .await?;
+
+    if *q.result.node_id.inner() == 0 {
+        return Err(anyhow!("네이버 에디터의 이미지 업로드 입력창을 찾지 못했습니다."));
+    }
+
+    let file_strings: Vec<String> = files
+        .iter()
+        .map(|p| p.to_string_lossy().to_string())
+        .collect();
+
+    page.execute(
+        SetFileInputFilesParams::builder()
+            .files(file_strings)
+            .node_id(q.result.node_id)
+            .build()
+            .map_err(|e| anyhow!("{}", e))?,
+    )
+    .await?;
+
+    // 업로드 로딩 완료 대기 (최대 25초)
+    for _ in 0..50 {
+        sleep(Duration::from_millis(500)).await;
+        let loading: bool = page
+            .evaluate(
+                r#"(() => !!document.querySelector('.se-loading, .se-image-loading, .se-is-loading'))()"#,
+            )
+            .await
+            .ok()
+            .and_then(|v| v.into_value().ok())
+            .unwrap_or(false);
+        if !loading {
+            break;
+        }
+    }
+    sleep(Duration::from_millis(600)).await;
+
+    // 이미지 아래로 커서 이동
+    let _ = page
+        .evaluate(
+            r#"(() => {
+                const comps = document.querySelectorAll('.se-component.se-image, .se-component.se-imageGroup');
+                const last = comps[comps.length - 1];
+                if (last) {
+                    const edge = last.querySelector('.se-component-edge-button-bottom, .se-edge-button-bottom');
+                    if (edge) edge.click();
+                }
+            })()"#,
+        )
+        .await;
+    sleep(Duration::from_millis(300)).await;
+    Ok(())
+}
+
+pub async fn open_naver_login_window(profile_id: &str) -> Result<LoginCheckResult> {
+    let dir = profile_dir_for("naver", profile_id)?;
+    let (mut browser, handle) = launch_chrome(&dir, false).await?;
+    let page = browser.new_page("https://nid.naver.com/nidlogin.login").await?;
+    let _ = restore_cookies(&page, &dir, NAVER_COOKIE_FILE).await;
+    let _ = page.goto("https://nid.naver.com/nidlogin.login?url=https%3A%2F%2Fblog.naver.com%2F").await;
+
+    // 최대 3분간 사용자가 직접 로그인 완료할 때까지 대기
+    let mut logged_in = false;
+    let mut account_id: Option<String> = None;
+
+    for _ in 0..180 {
+        sleep(Duration::from_secs(1)).await;
+        let url_str = page.url().await.ok().flatten().unwrap_or_default();
+        if url_str.contains("blog.naver.com") && !url_str.contains("nidlogin") {
+            logged_in = true;
+            // 블로그 ID 추출 시도
+            if let Ok(val) = page
+                .evaluate(
+                    r#"(() => {
+                        const m = location.href.match(/blog\.naver\.com\/([A-Za-z0-9_-]+)/);
+                        if (m && !['PostList.naver','MyBlog.naver'].includes(m[1])) return m[1];
+                        const a = document.querySelector('a[href*="blog.naver.com/"]');
+                        if (a) {
+                            const m2 = a.href.match(/blog\.naver\.com\/([A-Za-z0-9_-]+)/);
+                            if (m2) return m2[1];
+                        }
+                        return '';
+                    })()"#,
+                )
+                .await
+            {
+                if let Ok(s) = val.into_value::<String>() {
+                    if !s.is_empty() {
+                        account_id = Some(s);
+                    }
+                }
+            }
+            let _ = backup_cookies(&page, &dir, NAVER_COOKIE_FILE, NAVER_DOMAINS).await;
+            break;
+        }
+    }
+
+    let _ = browser.close().await;
+    handle.abort();
+
+    Ok(LoginCheckResult {
+        logged_in,
+        account_id,
+        blogs: vec![],
+        message: if logged_in {
+            "네이버 로그인 세션이 저장되었습니다.".to_string()
+        } else {
+            "로그인이 완료되지 않았거나 시간이 초과되었습니다.".to_string()
+        },
+    })
+}
+
+pub async fn check_naver_login(
+    profile_id: &str,
+    expected_blog_id: Option<String>,
+) -> Result<LoginCheckResult> {
+    let dir = profile_dir_for("naver", profile_id)?;
+    let cookie_path = dir.join(NAVER_COOKIE_FILE);
+    if !cookie_path.exists() {
+        return Ok(LoginCheckResult {
+            logged_in: false,
+            account_id: None,
+            blogs: vec![],
+            message: "저장된 네이버 로그인 세션이 없습니다. 먼저 [네이버 로그인 연결]을 진행해 주세요.".to_string(),
+        });
+    }
+
+    let (mut browser, handle) = launch_chrome(&dir, true).await?;
+    let page = browser.new_page("https://www.naver.com").await?;
+    let _ = restore_cookies(&page, &dir, NAVER_COOKIE_FILE).await;
+    let _ = page.goto("https://blog.naver.com/MyBlog.naver").await;
+    sleep(Duration::from_secs(2)).await;
+
+    let url_str = page.url().await.ok().flatten().unwrap_or_default();
+    let logged_in = url_str.contains("blog.naver.com") && !url_str.contains("nidlogin");
+    let mut account_id: Option<String> = None;
+
+    if logged_in {
+        if let Some(rest) = url_str.split("blog.naver.com/").nth(1) {
+            let cand = rest.split(['/', '?', '#']).next().unwrap_or("");
+            if !cand.is_empty() && !cand.eq_ignore_ascii_case("MyBlog.naver") {
+                account_id = Some(cand.to_string());
+            }
+        }
+        let _ = backup_cookies(&page, &dir, NAVER_COOKIE_FILE, NAVER_DOMAINS).await;
+    }
+
+    let _ = browser.close().await;
+    handle.abort();
+
+    let expected = expected_blog_id
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+
+    let (final_ok, message) = if !logged_in {
+        (
+            false,
+            "네이버 로그인이 만료되었거나 연결되지 않았습니다. 다시 로그인해 주세요.".to_string(),
+        )
+    } else if let (Some(exp), Some(actual)) = (&expected, &account_id) {
+        if exp.eq_ignore_ascii_case(actual) {
+            (
+                true,
+                format!("로그인 확인 완료 — 블로그 ID({}) 일치 · 발행 가능", actual),
+            )
+        } else {
+            (
+                false,
+                format!(
+                    "계정 불일치: 로그인된 네이버 ID는 '{}'인데 입력된 블로그 ID는 '{}'입니다.",
+                    actual, exp
+                ),
+            )
+        }
+    } else if let Some(actual) = &account_id {
+        (
+            true,
+            format!("로그인 확인 완료 — 감지된 네이버 블로그 ID: {}", actual),
+        )
+    } else {
+        (
+            true,
+            "네이버 로그인 세션이 유효합니다. (블로그 ID를 입력하고 저장해 주세요.)".to_string(),
+        )
+    };
+
+    Ok(LoginCheckResult {
+        logged_in: final_ok,
+        account_id,
+        blogs: vec![],
+        message,
+    })
+}
+
+pub async fn publish_to_naver(
+    app: &AppHandle,
+    ctrl: &PublishController,
+    task: PublishTask,
+) -> PublishResult {
+    ctrl.reset();
+    match publish_to_naver_inner(app, ctrl, &task).await {
+        Ok(res) => res,
+        Err(err) => PublishResult {
+            success: false,
+            platform: "naver".to_string(),
+            mode: task.mode,
+            post_url: None,
+            message: "네이버 발행 중 오류가 발생했습니다.".to_string(),
+            error: Some(err.to_string()),
+        },
+    }
+}
+
+async fn publish_to_naver_inner(
+    app: &AppHandle,
+    ctrl: &PublishController,
+    task: &PublishTask,
+) -> Result<PublishResult> {
+    let blog_id = task.blog_id.trim();
+    if blog_id.is_empty() {
+        return Err(anyhow!("네이버 블로그 ID가 설정되지 않았습니다."));
+    }
+
+    let dir = profile_dir_for("naver", &task.profile_id)?;
+    let temp_dir = tempfile::tempdir()?;
+
+    // 이미지 임시 파일로 저장
+    emit_log(app, "사진 파일 준비 중...");
+    let mut photo_files: Vec<PathBuf> = Vec::new();
+    for (idx, p) in task.photos.iter().enumerate() {
+        if let Ok(path) = decode_data_url_to_temp_file(&p.data_url, temp_dir.path(), idx) {
+            photo_files.push(path);
+        }
+    }
+    let card_file = task
+        .card_image_data_url
+        .as_deref()
+        .filter(|s| !s.is_empty())
+        .and_then(|u| decode_data_url_to_temp_file(u, temp_dir.path(), 999).ok());
+
+    emit_log(app, "Chrome 실행 및 네이버 글쓰기 에디터 열기...");
+    let (mut browser, handle) = launch_chrome(&dir, false).await?;
+    let page = browser.new_page("https://www.naver.com").await?;
+    let _ = restore_cookies(&page, &dir, NAVER_COOKIE_FILE).await;
+
+    let write_url = format!("https://blog.naver.com/{}/postwrite", blog_id);
+    page.goto(&write_url).await?;
+    sleep(Duration::from_secs(3)).await;
+
+    if ctrl.is_cancelled() {
+        let _ = browser.close().await;
+        handle.abort();
+        return Err(anyhow!("사용자가 발행을 취소했습니다."));
+    }
+
+    let current_url = page.url().await.ok().flatten().unwrap_or_default();
+    if current_url.contains("nidlogin") {
+        let _ = browser.close().await;
+        handle.abort();
+        return Err(anyhow!(
+            "네이버 로그인이 필요합니다. 먼저 [네이버 로그인 연결]을 진행해 주세요."
+        ));
+    }
+
+    // 에디터 로드 대기
+    for _ in 0..25 {
+        let ready: bool = page
+            .evaluate("() => !!document.querySelector('.se-title-text')")
+            .await
+            .ok()
+            .and_then(|v| v.into_value().ok())
+            .unwrap_or(false);
+        if ready {
+            break;
+        }
+        sleep(Duration::from_millis(500)).await;
+    }
+
+    dismiss_editor_popups(&page).await;
+
+    // 1) 제목 입력
+    emit_log(app, format!("제목 입력 중: {}", task.title));
+    let _ = page
+        .evaluate("() => { const el = document.querySelector('.se-title-text'); if (el) el.click(); }")
+        .await;
+    sleep(Duration::from_millis(300)).await;
+    insert_text_cdp(&page, &task.title).await?;
+    sleep(Duration::from_millis(300)).await;
+
+    // 2) 본문 포커스
+    let _ = page
+        .evaluate(
+            r#"(() => {
+                const p = document.querySelector('.se-main-container .se-component.se-text .se-text-paragraph');
+                if (p) p.click();
+            })()"#,
+        )
+        .await;
+    sleep(Duration::from_millis(350)).await;
+
+    // 3) 도입부 입력
+    emit_log(app, "도입부 및 핵심 요약 입력 중...");
+    for para in &task.intro_paragraphs {
+        if ctrl.is_cancelled() {
+            return Err(anyhow!("사용자가 발행을 취소했습니다."));
+        }
+        insert_text_cdp(&page, para).await?;
+        press_enter(&page).await?;
+        press_enter(&page).await?;
+    }
+
+    // 4) 핵심 요약 포인트
+    if !task.spec_summary.is_empty() {
+        insert_text_cdp(&page, "▶ 핵심 요약 포인트").await?;
+        press_enter(&page).await?;
+        for item in &task.spec_summary {
+            insert_text_cdp(&page, &format!("• {}", item)).await?;
+            press_enter(&page).await?;
+        }
+        press_enter(&page).await?;
+    }
+
+    // 5) 섹션별 소제목 + 사진 + 본문 입력
+    for (s_idx, sec) in task.sections.iter().enumerate() {
+        if ctrl.is_cancelled() {
+            return Err(anyhow!("사용자가 발행을 취소했습니다."));
+        }
+        emit_log(
+            app,
+            format!("섹션 {}/{} 작성 중...", s_idx + 1, task.sections.len()),
+        );
+
+        if !sec.subtitle.trim().is_empty() {
+            insert_text_cdp(&page, &sec.subtitle).await?;
+            press_enter(&page).await?;
+            press_enter(&page).await?;
+        }
+
+        let sec_files: Vec<PathBuf> = sec
+            .photo_indices
+            .iter()
+            .filter_map(|&idx| photo_files.get(idx).cloned())
+            .collect();
+        if !sec_files.is_empty() {
+            emit_log(
+                app,
+                format!("섹션 {} 사진 {}장 업로드 중...", s_idx + 1, sec_files.len()),
+            );
+            if let Err(e) = upload_images_to_naver(&page, &sec_files).await {
+                emit_log(app, format!("사진 업로드 경고: {}", e));
+            }
+            press_enter(&page).await?;
+        }
+
+        for para in &sec.paragraphs {
+            insert_text_cdp(&page, para).await?;
+            press_enter(&page).await?;
+            press_enter(&page).await?;
+        }
+    }
+
+    // 6) Q&A 섹션
+    if !task.qa_list.is_empty() {
+        emit_log(app, "자주 묻는 질문(Q&A) 입력 중...");
+        insert_text_cdp(&page, "▶ 자주 묻는 질문 (Q&A)").await?;
+        press_enter(&page).await?;
+        for qa in &task.qa_list {
+            insert_text_cdp(&page, &format!("Q. {}", qa.question)).await?;
+            press_enter(&page).await?;
+            insert_text_cdp(&page, &format!("A. {}", qa.answer)).await?;
+            press_enter(&page).await?;
+            press_enter(&page).await?;
+        }
+    }
+
+    // 7) 맺음말 및 하단 배너/명함
+    emit_log(app, "맺음말 및 하단 정보 입력 중...");
+    for para in &task.closing_paragraphs {
+        insert_text_cdp(&page, para).await?;
+        press_enter(&page).await?;
+        press_enter(&page).await?;
+    }
+    if let Some(footer) = &task.author_footer {
+        if !footer.trim().is_empty() {
+            insert_text_cdp(&page, footer).await?;
+            press_enter(&page).await?;
+        }
+    }
+    if let Some(link) = &task.contact_link {
+        if !link.trim().is_empty() {
+            insert_text_cdp(&page, link).await?;
+            press_enter(&page).await?;
+        }
+    }
+    if let Some(cf) = card_file {
+        let _ = upload_images_to_naver(&page, &[cf]).await;
+    }
+
+    // 8) 발행 또는 임시저장
+    let is_draft = task.mode == "draft";
+    if is_draft {
+        emit_log(app, "네이버 임시저장 버튼 클릭 중...");
+        let _ = page
+            .evaluate(
+                r#"(() => {
+                    const btn = document.querySelector('button.save_btn__bzc5B, button[class*="save_btn"]');
+                    if (btn) btn.click();
+                })()"#,
+            )
+            .await;
+        sleep(Duration::from_secs(2)).await;
+        let _ = backup_cookies(&page, &dir, NAVER_COOKIE_FILE, NAVER_DOMAINS).await;
+        emit_log(app, "네이버 임시저장이 완료되었습니다.");
+        let _ = browser.close().await;
+        handle.abort();
+        return Ok(PublishResult {
+            success: true,
+            platform: "naver".to_string(),
+            mode: "draft".to_string(),
+            post_url: Some(write_url),
+            message: "네이버 블로그 임시저장이 완료되었습니다.".to_string(),
+            error: None,
+        });
+    }
+
+    // 공개 발행 레이어 열기
+    emit_log(app, "발행 설정 및 해시태그 입력 중...");
+    let _ = page
+        .evaluate(
+            r#"(() => {
+                const btn = document.querySelector('button.publish_btn__m9KHH, button[class*="publish_btn"], button.publish_btn');
+                if (btn) btn.click();
+            })()"#,
+        )
+        .await;
+    sleep(Duration::from_millis(1200)).await;
+
+    // 해시태그 입력
+    if !task.hashtags.is_empty() {
+        let _ = page
+            .evaluate(
+                r#"(() => {
+                    const inp = document.querySelector('input[placeholder*="태그"], .tag_input__P2k1A input, input[class*="tag"]');
+                    if (inp) { inp.focus(); inp.click(); }
+                })()"#,
+            )
+            .await;
+        sleep(Duration::from_millis(300)).await;
+        for tag in task.hashtags.iter().take(15) {
+            let clean = tag.trim().trim_start_matches('#');
+            if !clean.is_empty() {
+                insert_text_cdp(&page, clean).await?;
+                press_enter(&page).await?;
+            }
+        }
+    }
+
+    // 최종 발행 버튼 클릭
+    emit_log(app, "최종 발행 버튼 클릭 중...");
+    let _ = page
+        .evaluate(
+            r#"(() => {
+                const sels = [
+                    'button.confirm_btn__WEaBq',
+                    'button[class*="confirm_btn"]',
+                    'button[data-testid="seOnePublishBtn"]'
+                ];
+                for (const s of sels) {
+                    const b = document.querySelector(s);
+                    if (b) { b.click(); return true; }
+                }
+                const btns = Array.from(document.querySelectorAll('button'));
+                const pub = btns.reverse().find(b => (b.textContent || '').trim() === '발행');
+                if (pub) { pub.click(); return true; }
+                return false;
+            })()"#,
+        )
+        .await;
+
+    // 발행 완료 URL 이동 대기 (최대 15초)
+    let mut final_url = None;
+    for _ in 0..30 {
+        sleep(Duration::from_millis(500)).await;
+        let u = page.url().await.ok().flatten().unwrap_or_default();
+        if !u.contains("postwrite") && u.contains("blog.naver.com") {
+            final_url = Some(u);
+            break;
+        }
+    }
+
+    let _ = backup_cookies(&page, &dir, NAVER_COOKIE_FILE, NAVER_DOMAINS).await;
+    let _ = browser.close().await;
+    handle.abort();
+
+    emit_log(app, "네이버 블로그 발행이 완료되었습니다.");
+    Ok(PublishResult {
+        success: true,
+        platform: "naver".to_string(),
+        mode: "publish".to_string(),
+        post_url: final_url,
+        message: "네이버 블로그 공개 발행이 완료되었습니다.".to_string(),
+        error: None,
+    })
+}

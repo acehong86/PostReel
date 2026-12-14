@@ -1,0 +1,192 @@
+mod publishers;
+mod relay_server;
+mod storage;
+mod style_learner;
+
+use publishers::chrome::{LoginCheckResult, PublishController, PublishResult, PublishTask};
+use publishers::{naver, tistory};
+use relay_server::{RelayManager, RelayPayload, RelayServerInfo};
+use storage::{AppStateData, BlogDraft, BlogDraftSummary};
+use style_learner::StyleSamplesResult;
+use tauri::{AppHandle, State};
+
+#[tauri::command]
+fn load_app_state() -> Result<AppStateData, String> {
+    storage::load_app_state().map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn save_app_state(state: AppStateData) -> Result<(), String> {
+    storage::save_app_state(&state).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn list_drafts() -> Result<Vec<BlogDraftSummary>, String> {
+    storage::list_drafts().map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn save_draft(draft: BlogDraft) -> Result<BlogDraftSummary, String> {
+    storage::save_draft(draft).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn load_draft(id: String) -> Result<BlogDraft, String> {
+    storage::load_draft(&id).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn delete_draft(id: String) -> Result<(), String> {
+    storage::delete_draft(&id).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn fetch_naver_style_samples(input: String) -> Result<StyleSamplesResult, String> {
+    style_learner::collect_naver_style_samples(&input)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn start_mobile_relay(
+    app: AppHandle,
+    relay: State<'_, RelayManager>,
+) -> Result<RelayServerInfo, String> {
+    relay_server::start_or_get_relay(app, &relay)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn list_relay_queue(relay: State<'_, RelayManager>) -> Vec<RelayPayload> {
+    relay
+        .queue
+        .lock()
+        .map(|q| q.clone())
+        .unwrap_or_default()
+}
+
+#[tauri::command]
+fn remove_relay_item(id: String, relay: State<'_, RelayManager>) {
+    if let Ok(mut q) = relay.queue.lock() {
+        q.retain(|item| item.id != id);
+    }
+}
+
+#[tauri::command]
+async fn open_naver_login(profile_id: String) -> Result<LoginCheckResult, String> {
+    naver::open_naver_login_window(&profile_id)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn check_naver_login(
+    profile_id: String,
+    expected_blog_id: Option<String>,
+) -> Result<LoginCheckResult, String> {
+    naver::check_naver_login(&profile_id, expected_blog_id)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn publish_naver_post(
+    app: AppHandle,
+    ctrl: State<'_, PublishController>,
+    task: PublishTask,
+) -> Result<PublishResult, String> {
+    Ok(naver::publish_to_naver(&app, &ctrl, task).await)
+}
+
+#[tauri::command]
+async fn open_tistory_login(profile_id: String) -> Result<LoginCheckResult, String> {
+    tistory::open_tistory_login_window(&profile_id)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn check_tistory_login(
+    profile_id: String,
+    expected_blog_name: Option<String>,
+) -> Result<LoginCheckResult, String> {
+    tistory::check_tistory_login(&profile_id, expected_blog_name)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn open_external_url(url: String) -> Result<(), String> {
+    let trimmed = url.trim();
+    if !trimmed.starts_with("https://") && !trimmed.starts_with("http://") {
+        return Err("올바른 웹 주소(http/https)만 열 수 있습니다.".to_string());
+    }
+    #[cfg(target_os = "windows")]
+    {
+        std::process::Command::new("cmd")
+            .args(["/C", "start", "", trimmed])
+            .spawn()
+            .map_err(|e| e.to_string())?;
+    }
+    #[cfg(target_os = "macos")]
+    {
+        std::process::Command::new("open")
+            .arg(trimmed)
+            .spawn()
+            .map_err(|e| e.to_string())?;
+    }
+    #[cfg(target_os = "linux")]
+    {
+        std::process::Command::new("xdg-open")
+            .arg(trimmed)
+            .spawn()
+            .map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
+#[tauri::command]
+async fn publish_tistory_post(
+    app: AppHandle,
+    ctrl: State<'_, PublishController>,
+    task: PublishTask,
+) -> Result<PublishResult, String> {
+    Ok(tistory::publish_to_tistory(&app, &ctrl, task).await)
+}
+
+#[tauri::command]
+fn cancel_publish(ctrl: State<'_, PublishController>) {
+    ctrl.cancel();
+}
+
+#[cfg_attr(mobile, tauri::mobile_entry_point)]
+pub fn run() {
+    tauri::Builder::default()
+        .plugin(tauri_plugin_updater::Builder::new().build())
+        .plugin(tauri_plugin_process::init())
+        .manage(RelayManager::default())
+        .manage(PublishController::default())
+        .invoke_handler(tauri::generate_handler![
+            load_app_state,
+            save_app_state,
+            list_drafts,
+            save_draft,
+            load_draft,
+            delete_draft,
+            fetch_naver_style_samples,
+            start_mobile_relay,
+            list_relay_queue,
+            remove_relay_item,
+            open_naver_login,
+            check_naver_login,
+            publish_naver_post,
+            open_tistory_login,
+            check_tistory_login,
+            publish_tistory_post,
+            cancel_publish,
+            open_external_url
+        ])
+        .run(tauri::generate_context!())
+        .expect("PostReel Tauri 앱 실행 중 오류가 발생했습니다.");
+}

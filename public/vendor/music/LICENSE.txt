@@ -1,0 +1,23 @@
+CARNECT 릴스 배경음 — 출처와 라이선스 (2026-11-18 확인)
+
+모든 곡은 FreePD.com 에 공개된 음원으로 CC0 1.0 Universal(퍼블릭 도메인 기증)이다.
+https://creativecommons.org/publicdomain/zero/1.0/legalcode
+상업 이용·출처 표기 없이 사용·재배포할 수 있다. FreePD 원문 FAQ:
+"Can I include this music in an app that generates movies for users? YES!"
+FreePD.com 은 현재 문을 닫았고, 같은 원문과 파일은 보관 미러
+https://a.ocv.me/pub/stuff/music/freepd/ 에서 받았다(README.md 에 원문 그대로 보관).
+CC0 는 되돌릴 수 없는 기증이므로 사이트 폐쇄 뒤에도 라이선스는 유지된다.
+
+앱용 가공: 소리가 시작되는 지점부터 60초 자르기, 음량 -16 LUFS 맞춤, 0.3초 페이드인·2초 페이드아웃, MP3 128kbps.
+
+| 파일 | 원곡 (FreePD 분류) |
+|---|---|
+| lounge.mp3    | Martini Sunset (jazz) |
+| piano.mp3     | Lovely Piano Song (romantic) |
+| fresh.mp3     | Fresh Focus (upbeat) |
+| sunshine.mp3  | City Sunshine (upbeat) |
+| beat.mp3      | Beat One (electronic) |
+| cinematic.mp3 | Emotional Blockbuster 2 (epic) |
+
+주의: 퍼블릭 도메인 음원은 누구나 쓸 수 있어, 드물게 유튜브 Content ID 가 잘못 저작권을 주장할 수 있다.
+그때는 "퍼블릭 도메인(CC0, FreePD)" 으로 이의 제기하면 된다.
