@@ -201,6 +201,7 @@ pub async fn launch_chrome(
         .chrome_executable(exe)
         .user_data_dir(profile_dir)
         .port(0)
+        .viewport(None)
         .window_size(1360, 920)
         .arg("--disable-blink-features=AutomationControlled")
         .arg("--no-first-run")

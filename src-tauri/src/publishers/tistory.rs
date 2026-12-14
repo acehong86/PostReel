@@ -41,9 +41,7 @@ pub fn extract_tistory_blog_name(input: &str) -> String {
         .to_string()
 }
 
-async fn read_my_tistory_blogs(page: &Page) -> (bool, Vec<String>) {
-    let _ = page.goto("https://www.tistory.com/").await;
-    sleep(Duration::from_millis(1200)).await;
+async fn fetch_my_tistory_blogs_in_place(page: &Page) -> (bool, Vec<String>) {
     let res = page
         .evaluate(
             r#"(async () => {
@@ -82,22 +80,30 @@ async fn read_my_tistory_blogs(page: &Page) -> (bool, Vec<String>) {
     (false, vec![])
 }
 
+async fn read_my_tistory_blogs(page: &Page) -> (bool, Vec<String>) {
+    let _ = page.goto("https://www.tistory.com/").await;
+    sleep(Duration::from_millis(1200)).await;
+    fetch_my_tistory_blogs_in_place(page).await
+}
+
 pub async fn open_tistory_login_window(profile_id: &str) -> Result<LoginCheckResult> {
     let dir = profile_dir_for("tistory", profile_id)?;
     let (mut browser, handle) = launch_chrome(&dir, false).await?;
-    let page = browser
-        .new_page("https://www.tistory.com/auth/login")
-        .await?;
+    let page = browser.new_page("about:blank").await?;
     let _ = restore_cookies(&page, &dir, TISTORY_COOKIE_FILE).await;
     let _ = page.goto("https://www.tistory.com/auth/login").await;
 
+    // 사용자가 카카오 로그인을 완료하고 티스토리로 돌아올 때까지 페이지 이동(goto) 없이 조용히 대기
     let mut logged_in = false;
     let mut blogs = Vec::new();
     for _ in 0..180 {
-        sleep(Duration::from_secs(1)).await;
+        sleep(Duration::from_secs(2)).await;
         let u = page.url().await.ok().flatten().unwrap_or_default();
-        if u.contains("tistory.com") && !u.contains("/auth/login") {
-            let (ok, list) = read_my_tistory_blogs(&page).await;
+        if u.is_empty() {
+            break; // 사용자가 창을 닫음
+        }
+        if u.contains("tistory.com") && !u.contains("/auth/login") && !u.contains("accounts.kakao.com") {
+            let (ok, list) = fetch_my_tistory_blogs_in_place(&page).await;
             if ok {
                 logged_in = true;
                 blogs = list;
