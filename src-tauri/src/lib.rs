@@ -3,6 +3,7 @@ mod relay_server;
 mod storage;
 mod style_learner;
 
+use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
 use publishers::chrome::{LoginCheckResult, PublishController, PublishResult, PublishTask};
 use publishers::{naver, tistory};
 use relay_server::{RelayManager, RelayPayload, RelayServerInfo};
@@ -117,6 +118,65 @@ async fn check_tistory_login(
 }
 
 #[tauri::command]
+async fn generate_free_ai_image(prompt: String, seed: Option<u64>) -> Result<String, String> {
+    let trimmed = prompt.trim();
+    if trimmed.is_empty() {
+        return Err("이미지 프롬프트가 비어 있습니다.".to_string());
+    }
+    let client = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(45))
+        .build()
+        .map_err(|e| e.to_string())?;
+
+    let encoded = url::form_urlencoded::byte_serialize(trimmed.as_bytes()).collect::<String>();
+    let base_seed = seed.unwrap_or_else(|| (chrono::Utc::now().timestamp_millis() as u64) % 999_999);
+
+    let mut last_err = String::new();
+    for (idx, model) in ["flux", "turbo"].iter().enumerate() {
+        let s = base_seed.wrapping_add((idx as u64) * 137);
+        let req_url = format!(
+            "https://image.pollinations.ai/prompt/{}?width=1024&height=768&model={}&nologo=true&enhance=false&seed={}",
+            encoded, model, s
+        );
+        match client
+            .get(&req_url)
+            .header("User-Agent", "PostReel/0.1.6")
+            .send()
+            .await
+        {
+            Ok(resp) if resp.status().is_success() => {
+                let ct = resp
+                    .headers()
+                    .get(reqwest::header::CONTENT_TYPE)
+                    .and_then(|v| v.to_str().ok())
+                    .unwrap_or("image/jpeg")
+                    .split(';')
+                    .next()
+                    .unwrap_or("image/jpeg")
+                    .to_string();
+                if ct.starts_with("image/") {
+                    if let Ok(bytes) = resp.bytes().await {
+                        if bytes.len() > 4096 {
+                            let b64 = BASE64.encode(&bytes);
+                            return Ok(format!("data:{};base64,{}", ct, b64));
+                        }
+                    }
+                }
+                last_err = format!("유효하지 않은 이미지 응답 ({})", ct);
+            }
+            Ok(resp) => {
+                last_err = format!("HTTP {}", resp.status());
+            }
+            Err(e) => {
+                last_err = e.to_string();
+            }
+        }
+    }
+
+    Err(format!("무료 AI 이미지 생성 실패: {}", last_err))
+}
+
+#[tauri::command]
 fn open_external_url(url: String) -> Result<(), String> {
     let trimmed = url.trim();
     if !trimmed.starts_with("https://") && !trimmed.starts_with("http://") {
@@ -185,7 +245,8 @@ pub fn run() {
             check_tistory_login,
             publish_tistory_post,
             cancel_publish,
-            open_external_url
+            open_external_url,
+            generate_free_ai_image
         ])
         .run(tauri::generate_context!())
         .expect("PostReel Tauri 앱 실행 중 오류가 발생했습니다.");

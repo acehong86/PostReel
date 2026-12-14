@@ -1,6 +1,7 @@
 import * as pdfjsLib from 'pdfjs-dist';
 import pdfWorkerUrl from 'pdfjs-dist/build/pdf.worker.min.mjs?url';
 import type { BlogProfile, CardThemeId, PhotoItem, RefPage, Storyboard } from './types';
+import { isTauriEnv, tauriInvoke } from './types';
 import { getIndustryPreset } from './prompts';
 
 pdfjsLib.GlobalWorkerOptions.workerSrc = pdfWorkerUrl;
@@ -374,6 +375,59 @@ async function finalizeAiImage(dataUrl: string, watermarkText: string): Promise<
   return photoFromCanvas(canvas, 'ai');
 }
 
+async function generateFreeFluxImage(prompt: string): Promise<string | null> {
+  try {
+    const seed = Math.floor(Math.random() * 900_000) + 1000;
+    if (isTauriEnv()) {
+      return await tauriInvoke<string>('generate_free_ai_image', { prompt, seed });
+    }
+    const url = `https://image.pollinations.ai/prompt/${encodeURIComponent(prompt)}?width=1024&height=768&model=flux&nologo=true&seed=${seed}`;
+    const resp = await fetch(url);
+    if (!resp.ok) return null;
+    const blob = await resp.blob();
+    return await new Promise<string>((resolve, reject) => {
+      const fr = new FileReader();
+      fr.onload = () => resolve(String(fr.result || ''));
+      fr.onerror = reject;
+      fr.readAsDataURL(blob);
+    });
+  } catch {
+    return null;
+  }
+}
+
+export async function generateSectionAiPhoto(opts: {
+  apiKey: string;
+  industryId: string;
+  topic: string;
+  subtitle: string;
+  imagePrompt?: string;
+  watermarkText: string;
+  tryGemini?: boolean;
+}): Promise<{ photo: PhotoItem | null; usedGemini: boolean; usedFree: boolean }> {
+  const industry = getIndustryPreset(opts.industryId);
+  const base = (opts.imagePrompt || `${opts.topic}, ${plainText(opts.subtitle)}`).trim();
+  const prompt = `${base}. ${industry.photoStyleEn}, 4:3 aspect ratio. Photorealistic, clean composition, no text, no watermark, no logos, no recognizable human faces.`;
+
+  let raw: string | null = null;
+  let usedGemini = false;
+  let usedFree = false;
+
+  if (opts.tryGemini !== false && opts.apiKey.trim()) {
+    raw = await generateGeminiAiImage(opts.apiKey.trim(), prompt);
+    if (raw) usedGemini = true;
+  }
+  if (!raw) {
+    raw = await generateFreeFluxImage(prompt);
+    if (raw) usedFree = true;
+  }
+  if (!raw) {
+    return { photo: null, usedGemini: false, usedFree: false };
+  }
+  const photo = await finalizeAiImage(raw, opts.watermarkText || 'AI 생성 이미지');
+  return { photo, usedGemini, usedFree };
+}
+
 export async function buildNoPhotoImages(opts: {
   storyboard: Storyboard;
   profile: BlogProfile;
@@ -385,7 +439,6 @@ export async function buildNoPhotoImages(opts: {
   onProgress?: (msg: string) => void;
 }): Promise<{ photos: PhotoItem[]; aiCount: number }> {
   const { storyboard, profile, apiKey, industryId, categoryLabel, topic, allowAiImage, onProgress } = opts;
-  const industry = getIndustryPreset(industryId);
   const sections = storyboard.sections || [];
   const qa = storyboard.qa_list?.[0];
   const themeId = profile.cardTheme || 'modern-dark';
@@ -395,21 +448,17 @@ export async function buildNoPhotoImages(opts: {
     s.photo_indices = [];
   });
 
-  let aiAvailable = allowAiImage && Boolean(apiKey.trim());
+  let geminiOk = allowAiImage && Boolean(apiKey.trim());
+  let freeOk = allowAiImage;
   let aiCount = 0;
+  const aiTargetTotal = Math.max(1, sections.length - 1);
 
   for (let i = 0; i < sections.length; i++) {
     const sec = sections[i];
     let photo: PhotoItem | null = null;
 
-    if (i === 0) {
-      photo = renderCardImage('cover', {
-        themeId,
-        categoryLabel,
-        title: storyboard.title,
-        profile,
-      });
-    } else if (i === sections.length - 1) {
+    if (i === sections.length - 1) {
+      // 마지막 섹션은 브랜드·연락처·CTA 마무리 카드
       photo = renderCardImage('contact', {
         themeId,
         categoryLabel,
@@ -417,19 +466,36 @@ export async function buildNoPhotoImages(opts: {
         profile,
       });
     } else {
-      if (aiAvailable) {
-        onProgress?.(`AI 이미지 생성 중 (${aiCount + 1}/3)...`);
-        const base = (sec.image_prompt || `${topic}, ${plainText(sec.subtitle)}`).trim();
-        const prompt = `${base}. ${industry.photoStyleEn}, 4:3 aspect ratio. No text, no watermark, no logos, no recognizable human faces.`;
-        const raw = await generateGeminiAiImage(apiKey, prompt);
-        if (raw) {
-          photo = await finalizeAiImage(raw, profile.aiWatermarkText || 'AI 생성 이미지');
+      // 섹션 1 ~ 4: 내용에 맞는 AI 사진 생성 (1순위 Gemini → 2순위 무료 FLUX)
+      if (allowAiImage && (geminiOk || freeOk)) {
+        onProgress?.(`내용에 맞는 AI 사진 생성 중 (${i + 1}/${aiTargetTotal})...`);
+        const res = await generateSectionAiPhoto({
+          apiKey: geminiOk ? apiKey : '',
+          industryId,
+          topic,
+          subtitle: sec.subtitle,
+          imagePrompt: sec.image_prompt,
+          watermarkText: profile.aiWatermarkText || 'AI 생성 이미지',
+          tryGemini: geminiOk,
+        });
+        if (!res.usedGemini) geminiOk = false; // 무료 키면 다음 섹션부터 바로 무료 FLUX 사용
+        if (res.photo) {
+          photo = res.photo;
           aiCount++;
-        } else {
-          aiAvailable = false; // 무료 키/한도 초과 시 카드 이미지로 자동 폴백
+        } else if (!geminiOk) {
+          freeOk = false;
         }
       }
-      if (!photo && i === 1 && storyboard.spec_summary?.length) {
+
+      // AI 사진 생성 실패 또는 옵션 해제 시 테마 카드로 안전 폴백
+      if (!photo && i === 0) {
+        photo = renderCardImage('cover', {
+          themeId,
+          categoryLabel,
+          title: storyboard.title,
+          profile,
+        });
+      } else if (!photo && i === 1 && storyboard.spec_summary?.length) {
         photo = renderCardImage('spec', {
           themeId,
           categoryLabel,
@@ -453,7 +519,6 @@ export async function buildNoPhotoImages(opts: {
       photos.push(photo);
       sec.photo_indices = [photos.length - 1];
     }
-    delete sec.image_prompt;
   }
 
   return { photos, aiCount };

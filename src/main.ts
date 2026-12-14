@@ -24,6 +24,7 @@ import {
 import {
   buildNoPhotoImages,
   fileToCompressedPhoto,
+  generateSectionAiPhoto,
   parseReferenceFiles,
 } from './modules/image-studio';
 import {
@@ -462,6 +463,9 @@ function renderBlogPreview() {
         <div class="section-card">
           <div class="section-head">
             <input class="editable-subtitle" data-sec-sub="${sIdx}" value="${escapeHtml(sec.subtitle)}" />
+            <button class="btn-outline compact" data-regen-ai-photo="${sIdx}" type="button">${
+              (sec.photo_indices || []).length ? 'AI 사진 다시 생성' : 'AI 사진 생성'
+            }</button>
             ${
               (sec.photo_indices || []).length >= 2
                 ? `<select class="select-field compact" data-sec-layout="${sIdx}">
@@ -568,6 +572,43 @@ function renderBlogPreview() {
       if (currentStoryboard?.sections[idx]) {
         currentStoryboard.sections[idx].photo_layout = el.value as PhotoLayout;
         renderBlogPreview();
+      }
+    });
+  });
+  canvas.querySelectorAll<HTMLButtonElement>('[data-regen-ai-photo]').forEach((btn) => {
+    btn.addEventListener('click', async () => {
+      const sIdx = Number(btn.dataset.regenAiPhoto);
+      const sec = currentStoryboard?.sections[sIdx];
+      if (!sec) return;
+      btn.disabled = true;
+      btn.textContent = 'AI 사진 생성 중...';
+      try {
+        const prof = getActiveProfile();
+        const res = await generateSectionAiPhoto({
+          apiKey: appState.geminiApiKey.trim(),
+          industryId: $<HTMLSelectElement>('industrySelect').value,
+          topic: $<HTMLInputElement>('topicInput').value.trim() || currentStoryboard?.title || '',
+          subtitle: sec.subtitle,
+          imagePrompt: sec.image_prompt,
+          watermarkText: prof.aiWatermarkText || 'AI 생성 이미지',
+        });
+        if (!res.photo) {
+          showToast('AI 사진 생성에 실패했습니다. 잠시 후 다시 시도해 주세요.');
+          return;
+        }
+        if (sec.photo_indices?.length && photos[sec.photo_indices[0]]) {
+          photos[sec.photo_indices[0]] = res.photo;
+        } else {
+          photos.push(res.photo);
+          sec.photo_indices = [photos.length - 1];
+        }
+        renderPhotoThumbs();
+        renderBlogPreview();
+        showToast(res.usedGemini ? 'Gemini AI 사진으로 교체했습니다.' : '무료 FLUX AI 사진으로 교체했습니다.');
+      } catch (err) {
+        showToast(`AI 사진 생성 오류: ${err instanceof Error ? err.message : String(err)}`);
+      } finally {
+        btn.disabled = false;
       }
     });
   });
