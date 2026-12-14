@@ -26,7 +26,12 @@ import {
   fileToCompressedPhoto,
   parseReferenceFiles,
 } from './modules/image-studio';
-import { generateStoryboard, learnNaverBlogStyle, testGeminiConnection } from './modules/blog-generator';
+import {
+  fetchAvailableTextModels,
+  generateStoryboard,
+  learnNaverBlogStyle,
+  testGeminiConnection,
+} from './modules/blog-generator';
 import { checkAppUpdate, installAppUpdate } from './modules/updater';
 import type { Update } from '@tauri-apps/plugin-updater';
 import {
@@ -155,13 +160,38 @@ function syncProfileUI() {
 
   const hasKey = Boolean(appState.geminiApiKey.trim());
   $('apiKeyDot').classList.toggle('ok', hasKey);
-  $('apiKeyStatusText').textContent = hasKey ? 'Gemini API 키 등록됨' : 'Gemini API 키 미등록';
+  $('apiKeyStatusText').textContent = hasKey
+    ? `Gemini (${appState.geminiModel || '자동'})`
+    : 'Gemini API 키 미등록';
+  const badge = $('activeModelBadge');
+  if (badge) badge.textContent = `적용 중: ${appState.geminiModel || '자동 선택'}`;
+}
+
+const DEFAULT_MODEL_OPTIONS = [
+  'gemini-3.8-flash',
+  'gemini-3.6-flash',
+  'gemini-3.5-flash',
+  'gemini-3.5-flash-lite',
+  'gemini-3.0-flash',
+  'gemini-2.5-flash',
+];
+
+function populateModelDropdown(models: string[], selectedModel?: string) {
+  const sel = $<HTMLSelectElement>('cfgModel');
+  const current = (selectedModel || appState.geminiModel || 'gemini-3.5-flash-lite').trim();
+  const list = Array.from(new Set([current, ...models, ...DEFAULT_MODEL_OPTIONS].filter(Boolean)));
+  sel.innerHTML = list
+    .map((m) => `<option value="${escapeHtml(m)}" ${m === current ? 'selected' : ''}>${escapeHtml(m)}</option>`)
+    .join('');
+  sel.value = current;
+  const badge = $('activeModelBadge');
+  if (badge) badge.textContent = `적용 중: ${current}`;
 }
 
 function syncSettingsForm() {
   const p = getActiveProfile();
   $<HTMLInputElement>('cfgApiKey').value = appState.geminiApiKey || '';
-  $<HTMLInputElement>('cfgModel').value = appState.geminiModel || 'gemini-3.5-flash-lite';
+  populateModelDropdown(DEFAULT_MODEL_OPTIONS, appState.geminiModel || 'gemini-3.5-flash-lite');
   $<HTMLInputElement>('cfgNaverId').value = p.naverBlogId || '';
   $<HTMLInputElement>('cfgTistoryName').value = p.tistoryBlogName || '';
   $<HTMLInputElement>('cfgProfileName').value = p.profileName || '';
@@ -1186,7 +1216,7 @@ function bindEvents() {
   // 설정 저장 · 멀티 프로필 관리 · 문체 학습 · 로그인 연동
   $('btnSaveSettings').addEventListener('click', async () => {
     appState.geminiApiKey = $<HTMLInputElement>('cfgApiKey').value.trim();
-    appState.geminiModel = $<HTMLInputElement>('cfgModel').value.trim() || 'gemini-3.5-flash-lite';
+    appState.geminiModel = $<HTMLSelectElement>('cfgModel').value.trim() || 'gemini-3.5-flash-lite';
     const p = getActiveProfile();
     p.naverBlogId = $<HTMLInputElement>('cfgNaverId').value.trim();
     p.tistoryBlogName = $<HTMLInputElement>('cfgTistoryName').value.trim();
@@ -1279,9 +1309,43 @@ function bindEvents() {
     }
   });
 
+  $<HTMLSelectElement>('cfgModel').addEventListener('change', async (e) => {
+    appState.geminiModel = (e.target as HTMLSelectElement).value;
+    await persistState();
+    showToast(`기본 Gemini 모델이 ${appState.geminiModel}(으)로 변경되었습니다.`);
+  });
+
+  $('btnRefreshModels').addEventListener('click', async () => {
+    const key = $<HTMLInputElement>('cfgApiKey').value.trim() || appState.geminiApiKey.trim();
+    if (!key) {
+      showToast('먼저 Gemini API Key를 입력해 주세요.');
+      return;
+    }
+    const btn = $<HTMLButtonElement>('btnRefreshModels');
+    btn.disabled = true;
+    btn.textContent = '조회 중...';
+    try {
+      const models = await fetchAvailableTextModels(key);
+      if (models.length) {
+        const picked = models.includes(appState.geminiModel) ? appState.geminiModel : models[0];
+        populateModelDropdown(models, picked);
+        appState.geminiModel = picked;
+        await persistState();
+        showToast(`사용 가능한 최신 모델 ${models.length}개를 불러왔습니다.`);
+      } else {
+        showToast('조회된 텍스트 모델이 없습니다.');
+      }
+    } catch (err) {
+      showToast(`모델 조회 실패: ${err instanceof Error ? err.message : String(err)}`);
+    } finally {
+      btn.disabled = false;
+      btn.textContent = '사용 가능 모델 조회';
+    }
+  });
+
   $('btnTestApiKey').addEventListener('click', async () => {
     const key = $<HTMLInputElement>('cfgApiKey').value.trim();
-    const model = $<HTMLInputElement>('cfgModel').value.trim();
+    const model = $<HTMLSelectElement>('cfgModel').value.trim();
     const statusEl = $('apiTestStatus');
     const btn = $<HTMLButtonElement>('btnTestApiKey');
     btn.disabled = true;
@@ -1290,17 +1354,20 @@ function bindEvents() {
     statusEl.textContent = 'Gemini API 서버 연결 및 모델 응답을 확인하고 있습니다...';
     try {
       const res = await testGeminiConnection(key, model);
+      if (res.availableModels.length) {
+        const nextModel = res.model || res.availableModels[0];
+        populateModelDropdown(res.availableModels, nextModel);
+        appState.geminiModel = nextModel;
+      }
       statusEl.className = `status-pill ${res.ok ? 'ok' : 'err'}`;
       statusEl.textContent = res.message;
       if (res.ok) {
         appState.geminiApiKey = key;
-        if (res.model) {
-          appState.geminiModel = res.model;
-          $<HTMLInputElement>('cfgModel').value = res.model;
-        }
+        if (res.model) appState.geminiModel = res.model;
         await persistState();
-        showToast('Gemini API 연결이 확인되어 자동 저장되었습니다.');
+        showToast(`Gemini API 연결 확인 완료 (${appState.geminiModel})`);
       } else {
+        await persistState();
         showToast(res.message);
       }
     } finally {

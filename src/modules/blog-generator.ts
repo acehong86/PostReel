@@ -257,8 +257,45 @@ export interface GeminiConnectionResult {
   ok: boolean;
   model: string;
   availableCount: number;
+  availableModels: string[];
   latencyMs: number;
   message: string;
+}
+
+export async function fetchAvailableTextModels(apiKey: string): Promise<string[]> {
+  const key = apiKey.trim();
+  if (!key) return [...PREFERRED_TEXT_MODELS];
+  const resp = await fetch(
+    `https://generativelanguage.googleapis.com/v1beta/models?pageSize=200&key=${encodeURIComponent(key)}`
+  );
+  if (!resp.ok) {
+    const errBody = await resp.json().catch(() => ({}));
+    throw new Error(errBody?.error?.message || `HTTP ${resp.status}`);
+  }
+  const data = await resp.json();
+  return sortByNewestGemini(
+    (data.models || [])
+      .filter(
+        (m: { name?: string; supportedGenerationMethods?: string[] }) =>
+          /gemini/i.test(m.name || '') &&
+          !/image|tts|embedding|aqa|vision|robotics|computer-use/i.test(m.name || '') &&
+          (m.supportedGenerationMethods || []).includes('generateContent')
+      )
+      .map((m: { name: string }) => m.name.replace(/^models\//, ''))
+  );
+}
+
+function friendlyGeminiError(model: string, rawMsg: string, status: number): string {
+  if (/API_KEY_INVALID|API key not valid/i.test(rawMsg)) {
+    return '유효하지 않은 Gemini API 키입니다. 키를 다시 확인해 주세요.';
+  }
+  if (/prepayment credits are depleted|billing|credit/i.test(rawMsg)) {
+    return `Google AI Studio 선불 크레딧이 소진되었습니다 (${model}). ai.studio/projects에서 크레딧을 충전하거나 무료 등급 프로젝트 키를 사용해 주세요.`;
+  }
+  if (status === 429 || /quota|RESOURCE_EXHAUSTED/i.test(rawMsg)) {
+    return `호출 한도(할당량)를 초과했습니다 (${model}). 잠시 후 다시 시도하거나 다른 모델을 선택해 주세요.`;
+  }
+  return `모델 호출 실패(${model}): ${rawMsg}`;
 }
 
 export async function testGeminiConnection(
@@ -271,6 +308,7 @@ export async function testGeminiConnection(
       ok: false,
       model: '',
       availableCount: 0,
+      availableModels: [],
       latencyMs: 0,
       message: 'API 키를 입력해 주세요.',
     };
@@ -280,17 +318,19 @@ export async function testGeminiConnection(
   try {
     // 1) 키 유효성 및 모델 목록 조회
     const listResp = await fetch(
-      `https://generativelanguage.googleapis.com/v1beta/models?pageSize=100&key=${encodeURIComponent(key)}`
+      `https://generativelanguage.googleapis.com/v1beta/models?pageSize=200&key=${encodeURIComponent(key)}`
     );
     if (!listResp.ok) {
       const errBody = await listResp.json().catch(() => ({}));
       const rawMsg = errBody?.error?.message || `HTTP ${listResp.status}`;
-      const friendly = /API_KEY_INVALID|API key not valid/i.test(rawMsg)
-        ? '유효하지 않은 Gemini API 키입니다. 앞뒤 공백이나 오타를 확인해 주세요.'
-        : listResp.status === 429
-          ? '호출 한도(할당량)를 초과했습니다. 잠시 후 다시 시도해 주세요.'
-          : `연결 실패: ${rawMsg}`;
-      return { ok: false, model: '', availableCount: 0, latencyMs: 0, message: friendly };
+      return {
+        ok: false,
+        model: '',
+        availableCount: 0,
+        availableModels: [],
+        latencyMs: 0,
+        message: friendlyGeminiError('models', rawMsg, listResp.status),
+      };
     }
 
     const listData = await listResp.json();
@@ -305,12 +345,12 @@ export async function testGeminiConnection(
         .map((m: { name: string }) => m.name.replace(/^models\//, ''))
     );
 
-    // 최신 3.x 우선 + 사용자 지정 모델 + 조회된 최신 flash 모델 순으로 자동 폴백 테스트
+    // 사용자가 직접 고른 모델이 있으면 최우선, 그다음 최신 3.x 권장 순으로 폴백 테스트
     const prefList = Array.from(
       new Set([
+        ...(preferredModel?.trim() && avail.includes(preferredModel.trim()) ? [preferredModel.trim()] : []),
         ...PREFERRED_TEXT_MODELS.filter((m) => avail.includes(m)),
         ...avail.filter((m) => /flash/i.test(m)),
-        ...(preferredModel?.trim() && avail.includes(preferredModel.trim()) ? [preferredModel.trim()] : []),
         ...avail,
       ])
     ).slice(0, 6);
@@ -318,6 +358,7 @@ export async function testGeminiConnection(
     const candidates = prefList.length ? prefList : ['gemini-3.5-flash-lite', 'gemini-3.8-flash'];
     let lastModel = candidates[0];
     let lastMsg = '';
+    let lastStatus = 0;
 
     for (const candidate of candidates) {
       lastModel = candidate;
@@ -339,14 +380,16 @@ export async function testGeminiConnection(
           ok: true,
           model: candidate,
           availableCount: avail.length,
+          availableModels: avail,
           latencyMs,
           message: `연결 성공 (${candidate} · 사용 가능 모델 ${avail.length}개 · ${latencyMs}ms)`,
         };
       }
 
       const errBody = await pingResp.json().catch(() => ({}));
+      lastStatus = pingResp.status;
       lastMsg = errBody?.error?.message || `HTTP ${pingResp.status}`;
-      if (/API_KEY_INVALID|API key not valid/i.test(lastMsg)) break;
+      if (/API_KEY_INVALID|API key not valid|prepayment credits are depleted/i.test(lastMsg)) break;
     }
 
     const latencyMs = Math.round(performance.now() - t0);
@@ -354,14 +397,16 @@ export async function testGeminiConnection(
       ok: false,
       model: lastModel,
       availableCount: avail.length,
+      availableModels: avail,
       latencyMs,
-      message: `모델 호출 실패(${lastModel}): ${lastMsg}`,
+      message: friendlyGeminiError(lastModel, lastMsg, lastStatus),
     };
   } catch (err) {
     return {
       ok: false,
       model: '',
       availableCount: 0,
+      availableModels: [],
       latencyMs: 0,
       message: `네트워크 오류: ${err instanceof Error ? err.message : String(err)}`,
     };
