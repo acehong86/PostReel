@@ -66,6 +66,10 @@ const DEFAULT_PROFILE: BlogProfile = {
   region: '',
   phone: '',
   link: '',
+  kakaoLink: '',
+  youtubeLink: '',
+  instagramLink: '',
+  homepageLink: '',
   ctaText: '자세한 내용은 본문과 댓글로 편하게 문의해 주세요.',
   cardImageDataUrl: '',
   naverBlogId: '',
@@ -188,6 +192,16 @@ function populateModelDropdown(models: string[], selectedModel?: string) {
   if (badge) badge.textContent = `적용 중: ${current}`;
 }
 
+function getProfileSocialLinks(p: BlogProfile): { kind: 'kakao' | 'youtube' | 'instagram' | 'homepage'; label: string; url: string }[] {
+  const out: { kind: 'kakao' | 'youtube' | 'instagram' | 'homepage'; label: string; url: string }[] = [];
+  if (p.kakaoLink?.trim()) out.push({ kind: 'kakao', label: '카카오톡 상담', url: p.kakaoLink.trim() });
+  if (p.youtubeLink?.trim()) out.push({ kind: 'youtube', label: '유튜브', url: p.youtubeLink.trim() });
+  if (p.instagramLink?.trim()) out.push({ kind: 'instagram', label: '인스타그램', url: p.instagramLink.trim() });
+  const home = (p.homepageLink || p.link || '').trim();
+  if (home) out.push({ kind: 'homepage', label: '홈페이지 / 스토어', url: home });
+  return out;
+}
+
 function syncSettingsForm() {
   const p = getActiveProfile();
   $<HTMLInputElement>('cfgApiKey').value = appState.geminiApiKey || '';
@@ -201,7 +215,10 @@ function syncSettingsForm() {
   $<HTMLInputElement>('cfgRoleTitle').value = p.roleTitle || '';
   $<HTMLInputElement>('cfgRegion').value = p.region || '';
   $<HTMLInputElement>('cfgPhone').value = p.phone || '';
-  $<HTMLInputElement>('cfgLink').value = p.link || '';
+  $<HTMLInputElement>('cfgKakaoLink').value = p.kakaoLink || '';
+  $<HTMLInputElement>('cfgYoutubeLink').value = p.youtubeLink || '';
+  $<HTMLInputElement>('cfgInstagramLink').value = p.instagramLink || '';
+  $<HTMLInputElement>('cfgHomepageLink').value = p.homepageLink || p.link || '';
   $<HTMLInputElement>('cfgCtaText').value = p.ctaText || '';
   $<HTMLSelectElement>('cfgCardTheme').value = p.cardTheme || 'modern-dark';
   $<HTMLInputElement>('cfgWatermark').value = p.aiWatermarkText || 'AI 생성 이미지';
@@ -472,6 +489,21 @@ function renderBlogPreview() {
        </div>`
     : '';
 
+  const socialLinks = getProfileSocialLinks(getActiveProfile());
+  const socialHtml = socialLinks.length
+    ? `<div class="social-preview-box">
+         <div class="social-preview-title">공식 채널 바로가기</div>
+         <div class="social-btn-row">
+           ${socialLinks
+             .map(
+               (s) =>
+                 `<a class="social-btn ${s.kind}" href="${escapeHtml(s.url)}" target="_blank" rel="noopener">${escapeHtml(s.label)}</a>`
+             )
+             .join('')}
+         </div>
+       </div>`
+    : '';
+
   canvas.innerHTML = `
     <div class="article-sheet">
       <input id="editTitle" class="editable-title" value="${escapeHtml(sb.title)}" />
@@ -487,6 +519,7 @@ function renderBlogPreview() {
       ${sectionsHtml}
       ${qaHtml}
       <textarea id="editClosing" class="editable-body">${escapeHtml((sb.closing_paragraphs || []).join('\n\n'))}</textarea>
+      ${socialHtml}
       <div class="tag-row">
         ${(sb.hashtags || []).map((t) => `<span class="tag-chip">#${escapeHtml(t.replace(/^#/, ''))}</span>`).join('')}
       </div>
@@ -548,6 +581,7 @@ async function handleCopyPost() {
     return;
   }
   const sb = currentStoryboard;
+  const socialLinks = getProfileSocialLinks(getActiveProfile());
   const lines: string[] = [
     sb.title,
     '',
@@ -557,6 +591,9 @@ async function handleCopyPost() {
     ...sb.sections.flatMap((s) => [s.subtitle, ...s.paragraphs, '']),
     ...(sb.qa_list.length ? ['▶ Q&A', ...sb.qa_list.flatMap((q) => [`Q. ${q.question}`, `A. ${q.answer}`, ''])] : []),
     ...sb.closing_paragraphs,
+    ...(socialLinks.length
+      ? ['', '▶ 공식 채널 바로가기', ...socialLinks.map((s) => `• ${s.label}: ${s.url}`)]
+      : []),
     '',
     sb.hashtags.map((t) => `#${t.replace(/^#/, '')}`).join(' '),
   ];
@@ -615,7 +652,8 @@ async function handlePublish(mode: 'publish' | 'draft') {
         photos: photos.map((p) => ({ dataUrl: p.dataUrl, mimeType: p.mimeType })),
         cardImageDataUrl: profile.cardImageDataUrl || null,
         authorFooter: [profile.brandName, profile.authorName, profile.phone].filter(Boolean).join(' · ') || null,
-        contactLink: profile.link || null,
+        contactLink: profile.homepageLink || profile.link || null,
+        socialLinks: getProfileSocialLinks(profile),
       };
 
       const cmd = pf === 'naver' ? 'publish_naver_post' : 'publish_tistory_post';
@@ -1227,7 +1265,11 @@ function bindEvents() {
     p.roleTitle = $<HTMLInputElement>('cfgRoleTitle').value.trim();
     p.region = $<HTMLInputElement>('cfgRegion').value.trim();
     p.phone = $<HTMLInputElement>('cfgPhone').value.trim();
-    p.link = $<HTMLInputElement>('cfgLink').value.trim();
+    p.kakaoLink = $<HTMLInputElement>('cfgKakaoLink').value.trim();
+    p.youtubeLink = $<HTMLInputElement>('cfgYoutubeLink').value.trim();
+    p.instagramLink = $<HTMLInputElement>('cfgInstagramLink').value.trim();
+    p.homepageLink = $<HTMLInputElement>('cfgHomepageLink').value.trim();
+    p.link = p.homepageLink;
     p.ctaText = $<HTMLInputElement>('cfgCtaText').value.trim();
     p.cardTheme = $<HTMLSelectElement>('cfgCardTheme').value as BlogProfile['cardTheme'];
     p.aiWatermarkText = $<HTMLInputElement>('cfgWatermark').value.trim();

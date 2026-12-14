@@ -272,7 +272,16 @@ export function buildBlogPrompt(input: BuildBlogPromptInput): string {
 - 직함/소개: ${profile.roleTitle || '(미입력)'}
 - 대표 지역: ${profile.region || '(미입력)'}
 - 연락처: ${profile.phone || '(미입력)'}
-- 안내 링크: ${profile.link || '(미입력 — 링크 주소를 지어내지 말 것)'}
+- 공식 채널 링크: ${
+    [
+      profile.kakaoLink ? `카카오톡 상담(${profile.kakaoLink})` : '',
+      profile.youtubeLink ? `유튜브(${profile.youtubeLink})` : '',
+      profile.instagramLink ? `인스타그램(${profile.instagramLink})` : '',
+      profile.homepageLink || profile.link ? `홈페이지/스토어(${profile.homepageLink || profile.link})` : '',
+    ]
+      .filter(Boolean)
+      .join(', ') || '(미입력 — 링크 주소를 지어내지 말 것)'
+  }
 - 마무리 CTA 희망 문구: ${profile.ctaText || '(자연스럽게 마무리)'}
 
 [절대 규칙 1: 작성자 메모 및 사실 최우선]

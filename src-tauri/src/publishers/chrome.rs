@@ -38,6 +38,14 @@ pub struct PublishSection {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct SocialLink {
+    pub kind: String,  // "kakao" | "youtube" | "instagram" | "homepage"
+    pub label: String,
+    pub url: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct PublishTask {
     pub profile_id: String,
     pub blog_id: String,        // 네이버 ID 또는 티스토리 블로그명
@@ -54,6 +62,8 @@ pub struct PublishTask {
     pub card_image_data_url: Option<String>,
     pub author_footer: Option<String>,
     pub contact_link: Option<String>,
+    #[serde(default)]
+    pub social_links: Vec<SocialLink>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

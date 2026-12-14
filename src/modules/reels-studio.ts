@@ -1162,7 +1162,15 @@ export async function exportReelVideo(
 export function buildReelCaption(state: ReelState, sb: Storyboard, profile: BlogProfile): string {
   const hook = state.cuts[0]?.text?.replace(/==(.+?)==/g, '$1') || sb.title;
   const bullets = (sb.spec_summary || []).slice(0, 3).map((s) => `• ${s}`).join('\n');
-  const cta = [profile.ctaText, profile.link].filter(Boolean).join('\n');
+  const links = [
+    profile.kakaoLink ? `카카오톡 상담: ${profile.kakaoLink}` : '',
+    profile.youtubeLink ? `유튜브: ${profile.youtubeLink}` : '',
+    profile.instagramLink ? `인스타그램: ${profile.instagramLink}` : '',
+    profile.homepageLink || profile.link ? `홈페이지: ${profile.homepageLink || profile.link}` : '',
+  ]
+    .filter(Boolean)
+    .join('\n');
+  const cta = [profile.ctaText, links].filter(Boolean).join('\n');
   const tags = (sb.hashtags || []).slice(0, 10).map((t) => `#${t.replace(/^#/, '')}`).join(' ');
   return [hook, bullets, cta, tags].filter(Boolean).join('\n\n');
 }

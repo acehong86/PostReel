@@ -1032,3 +1032,62 @@ html, body {
   line-height: 1.55;
   color: var(--ink-secondary);
 }
+
+.social-card {
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--surface-muted);
+  padding: 12px;
+}
+
+.social-preview-box {
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--surface-muted);
+  padding: 12px 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.social-preview-title {
+  font-size: 12.5px;
+  font-weight: 700;
+  color: var(--ink);
+}
+
+.social-btn-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.social-btn {
+  display: inline-flex;
+  align-items: center;
+  padding: 7px 13px;
+  border-radius: 7px;
+  font-size: 12.5px;
+  font-weight: 700;
+  text-decoration: none;
+}
+
+.social-btn.kakao {
+  background: #fee500;
+  color: #191919;
+}
+
+.social-btn.youtube {
+  background: #ff0000;
+  color: #ffffff;
+}
+
+.social-btn.instagram {
+  background: #18181b;
+  color: #ffffff;
+}
+
+.social-btn.homepage {
+  background: #2563eb;
+  color: #ffffff;
+}

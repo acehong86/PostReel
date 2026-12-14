@@ -369,7 +369,7 @@
               <div class="divider"></div>
               <h3 class="sub-heading">앱 버전 및 자동 업데이트 (GitHub Releases)</h3>
               <div class="row-inline">
-                <span class="muted">현재 버전: <strong>v0.1.3</strong></span>
+                <span class="muted">현재 버전: <strong>v0.1.4</strong></span>
                 <button id="btnCheckUpdate" class="btn-outline compact" type="button">업데이트 확인</button>
               </div>
               <div id="updateStatus" class="status-pill idle">앱 실행 시 자동으로 새 버전을 확인합니다.</div>
@@ -414,14 +414,35 @@
                 </div>
               </div>
 
-              <div class="row-2">
-                <div class="field-group">
-                  <label class="field-label" for="cfgPhone">연락처 (선택)</label>
-                  <input id="cfgPhone" class="input-field" type="text" placeholder="예: 010-0000-0000" />
+              <div class="field-group">
+                <label class="field-label" for="cfgPhone">연락처 (선택)</label>
+                <input id="cfgPhone" class="input-field" type="text" placeholder="예: 010-0000-0000" />
+              </div>
+
+              <div class="social-card">
+                <div class="label-row">
+                  <span class="field-label">SNS &amp; 공식 채널 링크</span>
+                  <span class="hint-tag">입력한 채널만 버튼 생성</span>
                 </div>
-                <div class="field-group">
-                  <label class="field-label" for="cfgLink">안내 링크 (스토어/예약/카카오채널)</label>
-                  <input id="cfgLink" class="input-field" type="text" placeholder="https://..." />
+                <div class="row-2 mt-6">
+                  <div class="field-group">
+                    <label class="micro-label" for="cfgKakaoLink">카카오톡 상담</label>
+                    <input id="cfgKakaoLink" class="input-field" type="url" placeholder="https://open.kakao.com/..." />
+                  </div>
+                  <div class="field-group">
+                    <label class="micro-label" for="cfgYoutubeLink">유튜브</label>
+                    <input id="cfgYoutubeLink" class="input-field" type="url" placeholder="https://www.youtube.com/@..." />
+                  </div>
+                </div>
+                <div class="row-2 mt-6">
+                  <div class="field-group">
+                    <label class="micro-label" for="cfgInstagramLink">인스타그램</label>
+                    <input id="cfgInstagramLink" class="input-field" type="url" placeholder="https://www.instagram.com/..." />
+                  </div>
+                  <div class="field-group">
+                    <label class="micro-label" for="cfgHomepageLink">홈페이지 / 스토어 / 기타</label>
+                    <input id="cfgHomepageLink" class="input-field" type="url" placeholder="https://..." />
+                  </div>
                 </div>
               </div>
 

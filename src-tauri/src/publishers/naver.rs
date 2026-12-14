@@ -552,7 +552,21 @@ async fn publish_to_naver_inner(
             press_enter(&page).await?;
         }
     }
-    if let Some(link) = &task.contact_link {
+    if !task.social_links.is_empty() {
+        press_enter(&page).await?;
+        insert_text_cdp(&page, "▶ 공식 채널 바로가기").await?;
+        press_enter(&page).await?;
+        for item in &task.social_links {
+            if item.url.trim().is_empty() {
+                continue;
+            }
+            insert_text_cdp(&page, &format!("• {} :", item.label)).await?;
+            press_enter(&page).await?;
+            insert_text_cdp(&page, item.url.trim()).await?;
+            press_enter(&page).await?;
+            sleep(Duration::from_millis(250)).await;
+        }
+    } else if let Some(link) = &task.contact_link {
         if !link.trim().is_empty() {
             insert_text_cdp(&page, link).await?;
             press_enter(&page).await?;

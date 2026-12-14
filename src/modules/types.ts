@@ -17,6 +17,10 @@ export interface BlogProfile {
   region: string;
   phone: string;
   link: string;
+  kakaoLink?: string;
+  youtubeLink?: string;
+  instagramLink?: string;
+  homepageLink?: string;
   ctaText: string;
   cardImageDataUrl: string;
   naverBlogId: string;

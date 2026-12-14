@@ -343,7 +343,30 @@ async fn publish_to_tistory_inner(
             html.push_str(&format!("<p>{}</p>", escape_html(footer)));
         }
     }
-    if let Some(link) = &task.contact_link {
+    if !task.social_links.is_empty() {
+        html.push_str(
+            r#"<div style="margin:24px 0;padding:16px;border:1px solid #e2e8f0;border-radius:12px;background:#f8fafc;"><p style="margin:0 0 12px;font-weight:700;font-size:15px;color:#0d1526;">공식 채널 바로가기</p><div style="display:flex;flex-wrap:wrap;gap:8px;">"#,
+        );
+        for item in &task.social_links {
+            if item.url.trim().is_empty() {
+                continue;
+            }
+            let (bg, fg) = match item.kind.as_str() {
+                "kakao" => ("#FEE500", "#191919"),
+                "youtube" => ("#FF0000", "#FFFFFF"),
+                "instagram" => ("#18181B", "#FFFFFF"),
+                _ => ("#2563EB", "#FFFFFF"),
+            };
+            html.push_str(&format!(
+                r#"<a href="{}" target="_blank" rel="noopener" style="display:inline-block;padding:9px 15px;border-radius:8px;background:{};color:{};font-weight:700;font-size:13px;text-decoration:none;">{}</a>"#,
+                escape_html(item.url.trim()),
+                bg,
+                fg,
+                escape_html(&item.label)
+            ));
+        }
+        html.push_str("</div></div>");
+    } else if let Some(link) = &task.contact_link {
         if !link.trim().is_empty() {
             html.push_str(&format!(
                 r#"<p><a href="{0}" target="_blank" rel="noopener">{0}</a></p>"#,

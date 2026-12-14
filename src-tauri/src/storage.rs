@@ -19,6 +19,14 @@ pub struct BlogProfile {
     pub region: String,
     pub phone: String,
     pub link: String,
+    #[serde(default)]
+    pub kakao_link: String,
+    #[serde(default)]
+    pub youtube_link: String,
+    #[serde(default)]
+    pub instagram_link: String,
+    #[serde(default)]
+    pub homepage_link: String,
     pub cta_text: String,
     pub card_image_data_url: String,
     pub naver_blog_id: String,
@@ -42,6 +50,10 @@ impl Default for BlogProfile {
             region: String::new(),
             phone: String::new(),
             link: String::new(),
+            kakao_link: String::new(),
+            youtube_link: String::new(),
+            instagram_link: String::new(),
+            homepage_link: String::new(),
             cta_text: "자세한 내용은 댓글이나 링크로 편하게 문의해 주세요.".to_string(),
             card_image_data_url: String::new(),
             naver_blog_id: String::new(),
