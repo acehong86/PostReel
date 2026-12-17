@@ -8,8 +8,9 @@ use tauri::{AppHandle, Emitter};
 use tokio::time::sleep;
 
 use super::chrome::{
-    backup_cookies, launch_chrome, profile_dir_for, restore_cookies, LoginCheckResult,
-    PublishController, PublishResult, PublishTask,
+    backup_cookies, launch_chrome, profile_dir_for, restore_cookies,
+    validate_publish_task_affiliate, LoginCheckResult, PublishController, PublishResult,
+    PublishTask,
 };
 
 const TISTORY_COOKIE_FILE: &str = ".tistory_cookies.json";
@@ -236,6 +237,7 @@ async fn publish_to_tistory_inner(
     if blog_name.is_empty() {
         return Err(anyhow!("티스토리 블로그 이름이 설정되지 않았습니다."));
     }
+    validate_publish_task_affiliate(task)?;
 
     let dir = profile_dir_for("tistory", &task.profile_id)?;
     emit_log(app, "Chrome 실행 및 티스토리 글쓰기 화면 열기...");
@@ -300,6 +302,17 @@ async fn publish_to_tistory_inner(
     // 2) 본문 HTML 조립
     emit_log(app, "티스토리 본문 HTML 구성 및 에디터 입력 중...");
     let mut html = String::new();
+    if let Some(disc) = task
+        .affiliate_disclosure
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        html.push_str(&format!(
+            r#"<div style="margin:0 0 20px;padding:12px 14px;border:1px solid #cbd5e1;border-left:4px solid #0d1526;border-radius:8px;background:#f8fafc;color:#0d1526;font-size:15px;font-weight:600;line-height:1.55;">{}</div>"#,
+            escape_html(disc)
+        ));
+    }
     for p in &task.intro_paragraphs {
         html.push_str(&format!("<p>{}</p>", escape_html(p)));
     }
@@ -339,6 +352,26 @@ async fn publish_to_tistory_inner(
     for p in &task.closing_paragraphs {
         html.push_str(&format!("<p>{}</p>", escape_html(p)));
     }
+    if !task.affiliate_links.is_empty() {
+        html.push_str(
+            r#"<div style="margin:24px 0;padding:16px;border:1px solid #cbd5e1;border-radius:12px;background:#f8fafc;"><p style="margin:0 0 12px;font-weight:700;font-size:15px;color:#0d1526;">추천 상품 바로가기</p>"#,
+        );
+        for item in &task.affiliate_links {
+            let prod = item.product_name.trim();
+            let label = if item.cta_label.trim().is_empty() {
+                "상품 확인하기"
+            } else {
+                item.cta_label.trim()
+            };
+            html.push_str(&format!(
+                r#"<div style="margin-bottom:10px;"><p style="margin:0 0 6px;font-weight:700;font-size:14px;color:#0d1526;">{}</p><a href="{}" target="_blank" rel="noopener noreferrer sponsored" style="display:inline-block;padding:10px 16px;border-radius:8px;background:#0d1526;color:#ffffff;font-weight:700;font-size:14px;text-decoration:none;">{}</a></div>"#,
+                escape_html(prod),
+                escape_html(item.url.trim()),
+                escape_html(label)
+            ));
+        }
+        html.push_str("</div>");
+    }
     if let Some(footer) = &task.author_footer {
         if !footer.trim().is_empty() {
             html.push_str(&format!("<p>{}</p>", escape_html(footer)));
@@ -376,27 +409,98 @@ async fn publish_to_tistory_inner(
         }
     }
 
-    // 3) 제목 및 TinyMCE 본문 주입
+    // 3) 제목 및 TinyMCE 본문 주입 + 사후 반영 검증
+    let expected_disc = task
+        .affiliate_disclosure
+        .as_deref()
+        .map(str::trim)
+        .unwrap_or("");
+    let expected_urls: Vec<String> = task
+        .affiliate_links
+        .iter()
+        .map(|l| l.url.trim().to_string())
+        .collect();
     let set_js = format!(
         r#"(() => {{
             const title = {};
             const body = {};
+            const expDisc = {};
+            const expUrls = {};
             const titleEl = document.querySelector('#post-title-inp, textarea[placeholder*="제목"], input[placeholder*="제목"]');
+            let titleOk = false;
             if (titleEl) {{
                 titleEl.value = title;
                 titleEl.dispatchEvent(new Event('input', {{ bubbles: true }}));
                 titleEl.dispatchEvent(new Event('change', {{ bubbles: true }}));
+                titleOk = (titleEl.value || '').trim().length > 0;
             }}
+            let editorOk = false;
+            let content = '';
             if (window.tinymce) {{
                 const ed = window.tinymce.get('editor-tistory') || window.tinymce.activeEditor;
-                if (ed) {{ ed.setContent(body); ed.save(); }}
+                if (ed) {{
+                    ed.setContent(body);
+                    ed.save();
+                    content = ed.getContent() || '';
+                    editorOk = content.length > 0;
+                }}
             }}
+            const hasDisclosure = !expDisc || content.includes(expDisc);
+            const hasAllLinks = expUrls.every(u => content.includes(u));
+            return {{ titleOk, editorOk, hasDisclosure, hasAllLinks }};
         }})()"#,
         serde_json::to_string(&task.title)?,
-        serde_json::to_string(&html)?
+        serde_json::to_string(&html)?,
+        serde_json::to_string(expected_disc)?,
+        serde_json::to_string(&expected_urls)?
     );
-    let _ = page.evaluate(set_js).await;
+    let verify = page
+        .evaluate(set_js)
+        .await
+        .ok()
+        .and_then(|v| v.into_value::<serde_json::Value>().ok())
+        .unwrap_or_default();
+    let title_ok = verify.get("titleOk").and_then(|b| b.as_bool()).unwrap_or(false);
+    let editor_ok = verify.get("editorOk").and_then(|b| b.as_bool()).unwrap_or(false);
+    let has_disc = verify.get("hasDisclosure").and_then(|b| b.as_bool()).unwrap_or(false);
+    let has_links = verify.get("hasAllLinks").and_then(|b| b.as_bool()).unwrap_or(false);
     sleep(Duration::from_millis(600)).await;
+
+    if !title_ok || !editor_ok || !has_disc || !has_links {
+        let mut issues = Vec::new();
+        if !title_ok {
+            issues.push("제목 반영 실패");
+        }
+        if !editor_ok {
+            issues.push("TinyMCE 본문 반영 실패");
+        }
+        if !has_disc {
+            issues.push("최상단 공정위 고지문 반영 실패");
+        }
+        if !has_links {
+            issues.push("제휴 링크 URL 반영 실패");
+        }
+        let issue_str = issues.join(", ");
+        emit_log(
+            app,
+            format!("티스토리 에디터 사후 검증 실패({}) — 자동 발행을 중단하고 Chrome 창을 유지합니다.", issue_str),
+        );
+        let _ = backup_cookies(&page, &dir, TISTORY_COOKIE_FILE, TISTORY_DOMAINS).await;
+        handle.abort();
+        std::mem::forget(browser);
+        return Ok(PublishResult {
+            success: true,
+            manual_action_required: true,
+            platform: "tistory".to_string(),
+            mode: task.mode.clone(),
+            post_url: Some(new_post_url),
+            message: format!(
+                "티스토리 에디터 검증에서 문제({})가 감지되어 자동 발행을 중단했습니다. 열려 있는 Chrome 창에서 제목·고지문·제휴 링크를 확인한 뒤 직접 저장/발행해 주세요.",
+                issue_str
+            ),
+            error: None,
+        });
+    }
 
     // 4) 태그 입력
     if !task.hashtags.is_empty() {
@@ -477,18 +581,34 @@ async fn publish_to_tistory_inner(
     handle.abort();
 
     let blog_home = format!("https://{}.tistory.com/", blog_name);
-    emit_log(app, "티스토리 발행이 완료되었습니다.");
+    let has_specific_post_url = !after_url.is_empty()
+        && after_url != blog_home
+        && after_url.trim_end_matches('/') != blog_home.trim_end_matches('/')
+        && !after_url.contains("/manage/posts")
+        && !after_url.contains("/manage/newpost");
+    let resolved_url = if has_specific_post_url {
+        after_url
+    } else {
+        blog_home
+    };
+    emit_log(app, "티스토리 발행 처리가 완료되었습니다.");
 
     Ok(PublishResult {
         success: true,
         manual_action_required: false,
         platform: "tistory".to_string(),
         mode: task.mode.clone(),
-        post_url: Some(blog_home),
+        post_url: Some(resolved_url),
         message: if task.mode == "draft" || task.mode == "private" {
-            "티스토리 비공개 발행이 완료되었습니다.".to_string()
+            if has_specific_post_url {
+                "티스토리 비공개 게시가 완료되었습니다. PC·모바일 화면에서 고지문과 링크를 확인해 주세요.".to_string()
+            } else {
+                "티스토리 비공개 게시 요청이 완료되었습니다. 관리 페이지에서 실제 저장된 글과 공개 상태를 확인해 주세요.".to_string()
+            }
+        } else if has_specific_post_url {
+            "티스토리 공개 발행이 완료되었습니다. PC·모바일 화면에서 고지문과 링크를 확인해 주세요.".to_string()
         } else {
-            "티스토리 공개 발행이 완료되었습니다.".to_string()
+            "티스토리 공개 발행 요청이 완료되었습니다. 블로그 홈/관리 페이지에서 실제 게시물 URL과 고지문 노출을 확인해 주세요.".to_string()
         },
         error: None,
     })

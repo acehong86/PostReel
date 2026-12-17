@@ -29,6 +29,9 @@
           <button class="nav-item is-active" data-view="blog" type="button">
             <span>블로그 스튜디오</span>
           </button>
+          <button class="nav-item" data-view="affiliate" type="button">
+            <span>제휴 · 커머스 스튜디오</span>
+          </button>
           <button class="nav-item" data-view="reels" type="button">
             <span>릴스 스튜디오</span>
           </button>
@@ -166,6 +169,136 @@
                 <div class="empty-state">
                   <div class="empty-title">생성된 원고가 여기에 표시됩니다</div>
                   <p>좌측에서 업종과 글 유형을 고르고, 사진 또는 메모를 입력한 뒤 원고를 생성해 보세요.</p>
+                </div>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <!-- 1-2) 제휴 · 커머스 스튜디오 뷰 (쿠팡파트너스 · 네이버 쇼핑 커넥트 전용) -->
+        <section id="view-affiliate" class="view-pane">
+          <header class="view-header">
+            <div>
+              <h1>제휴 · 커머스 스튜디오</h1>
+              <p class="view-desc">쿠팡파트너스 · 네이버 쇼핑 커넥트 전용 원고 및 스레드 본문·답글 초안을 작성합니다.</p>
+            </div>
+            <div class="header-actions">
+              <button id="btnAffSaveDraft" class="btn-outline" type="button">임시저장</button>
+              <button id="btnAffReset" class="btn-outline" type="button">+ 새 제휴 원고</button>
+            </div>
+          </header>
+
+          <div class="studio-grid">
+            <!-- 좌측 제휴 상품 입력 패널 (Nano Banana 디자인 반영) -->
+            <div class="panel input-panel aff-input-panel">
+              <div class="aff-platform-switch" role="tablist" aria-label="제휴 플랫폼 선택">
+                <button class="aff-platform-tab is-active" data-aff-program="coupang" type="button">
+                  <span class="aff-dot dot-coupang"></span>
+                  <span>쿠팡파트너스</span>
+                </button>
+                <button class="aff-platform-tab" data-aff-program="naver_creator" type="button">
+                  <span class="aff-dot dot-naver"></span>
+                  <span>네이버 쇼핑 커넥트</span>
+                </button>
+              </div>
+
+              <div id="coupangApiSearchBox" class="coupang-search-box">
+                <div class="label-row">
+                  <label class="micro-label" for="coupangSearchInput">쿠팡 Open API 상품 탐색</label>
+                  <button id="btnCoupangGoldbox" class="btn-link" type="button">오늘의 골드박스</button>
+                </div>
+                <div class="row-inline">
+                  <input id="coupangSearchInput" class="input-field compact" type="text" placeholder="키워드 검색 (예: 무선 마우스, 핸디 청소기)" />
+                  <button id="btnCoupangSearch" class="btn-secondary compact" type="button">검색</button>
+                </div>
+                <div id="coupangSearchResults" class="coupang-results" style="display:none"></div>
+              </div>
+
+              <div class="field-group">
+                <div class="label-row">
+                  <label class="field-label" for="affiliateUrlInput">발급받은 제휴 링크 (https://)</label>
+                  <div class="row-inline">
+                    <button id="btnLoadDefaultAffLink" class="btn-link" type="button">설정 기본 링크 불러오기</button>
+                    <span id="affiliateUrlBadge" class="aff-verify-pill is-idle">입력 대기</span>
+                  </div>
+                </div>
+                <div class="row-inline">
+                  <input id="affiliateUrlInput" class="input-field" type="url" placeholder="https://link.coupang.com/... 또는 일반 쿠팡 URL" />
+                  <button id="btnConvertDeeplink" class="btn-outline compact" type="button" title="일반 쿠팡 URL을 Open API로 제휴 딥링크로 변환">딥링크 변환</button>
+                </div>
+                <div id="affiliateUrlFeedback" class="inline-feedback" style="display:none"></div>
+              </div>
+
+              <div class="field-group">
+                <label class="field-label" for="affiliateProductInput">상품명</label>
+                <input id="affiliateProductInput" class="input-field" type="text" placeholder="예: 로지텍 MX Master 3S 무선 마우스" />
+              </div>
+
+              <div class="field-group">
+                <label class="field-label" for="affiliatePriceNoteInput">가격 · 혜택 포인트 <span class="muted">(선택)</span></label>
+                <input id="affiliatePriceNoteInput" class="input-field" type="text" placeholder="예: 129,000원 · 로켓배송 / 카드 5% 즉시할인" />
+              </div>
+
+              <div class="field-group">
+                <label class="field-label" for="affiliateCtaInput">하단 CTA 문구</label>
+                <input id="affiliateCtaInput" class="input-field" type="text" placeholder="최저가 및 상세 스펙 확인하기" />
+              </div>
+
+              <div class="field-group">
+                <label class="field-label" for="affiliateMemoInput">실사용 포인트 · 강조 메모 <span class="muted">(선택)</span></label>
+                <textarea id="affiliateMemoInput" class="textarea-field" rows="3" placeholder="직접 써본 장점, 아쉬운 점, 추천 대상을 적어 주면 원고에 우선 반영합니다."></textarea>
+              </div>
+
+              <label class="check-row">
+                <input id="affiliateConfirmCheck" type="checkbox" />
+                <span>직접 발급한 제휴 링크 확인</span>
+              </label>
+
+              <div class="disclosure-mini aff-disclosure-card">
+                <div class="disclosure-mini-label">공정위 대가성 문구 · 본문 최상단 자동 고정</div>
+                <div id="affiliateDisclosurePreview" class="disclosure-mini-text"></div>
+              </div>
+
+              <div class="field-group">
+                <div class="label-row">
+                  <label class="field-label">상품 사진 <span id="affPhotoCountLabel" class="muted">(0장 · 없어도 생성 가능)</span></label>
+                  <button id="btnAffClearPhotos" class="btn-link" type="button">비우기</button>
+                </div>
+                <label class="dropzone aff-dropzone" for="affPhotoFileInput">
+                  <span>상품 사진을 클릭해 추가하세요 (여러 장 가능)</span>
+                  <input id="affPhotoFileInput" type="file" accept="image/*" multiple hidden />
+                </label>
+                <div id="affPhotoThumbGrid" class="thumb-grid"></div>
+              </div>
+
+              <button id="btnGenerateAffBlog" class="btn-primary full lg" type="button">제휴 전용 AI 원고 생성</button>
+            </div>
+
+            <!-- 우측 제휴 원고 미리보기 · 발행 · 스레드 패널 -->
+            <div class="panel output-panel">
+              <div class="output-toolbar aff-output-toolbar">
+                <div class="aff-underline-tabs">
+                  <button class="aff-tab-btn is-active" data-aff-preview-mode="visual" type="button">블로그 원고</button>
+                  <button class="aff-tab-btn" data-aff-preview-mode="mobile" type="button">모바일 미리보기</button>
+                  <button class="aff-tab-btn" data-aff-preview-mode="threads" type="button">스레드 본문·답글</button>
+                </div>
+                <div class="publish-controls">
+                  <select id="affPublishTargetSelect" class="select-field compact">
+                    <option value="naver">네이버 블로그</option>
+                    <option value="tistory">티스토리</option>
+                  </select>
+                  <button id="btnAffCopyPost" class="btn-outline compact" type="button">복사</button>
+                  <button id="btnAffPublishDraft" class="btn-outline compact" type="button">임시/비공개 발행</button>
+                  <button id="btnAffPublishLive" class="btn-primary compact" type="button">자동 공개 발행</button>
+                </div>
+              </div>
+
+              <div id="affPublishLogBar" class="log-bar" style="display:none"></div>
+
+              <div id="affPreviewCanvas" class="preview-canvas">
+                <div class="empty-state">
+                  <div class="empty-title">제휴 전용 원고가 여기에 표시됩니다</div>
+                  <p>좌측에서 쿠팡파트너스 또는 네이버 쇼핑 커넥트 링크와 상품명을 입력하고 [제휴 전용 AI 원고 생성]을 눌러 보세요.</p>
                 </div>
               </div>
             </div>
@@ -367,9 +500,64 @@
               <div id="tistoryLoginStatus" class="status-pill idle">미확인 — [티스토리 로그인 연결] 후 [아이디 · 로그인 확인]을 눌러 주세요.</div>
 
               <div class="divider"></div>
+              <h3 class="sub-heading">스레드(Threads) 공식 API 연동</h3>
+              <div class="field-group">
+                <label class="field-label" for="cfgThreadsToken">Threads 장기 액세스 토큰 <span class="muted">(OS 자격 증명 저장소 전용)</span></label>
+                <div class="row-inline">
+                  <input id="cfgThreadsToken" class="input-field" type="password" placeholder="Meta Threads 액세스 토큰 입력 (평문 설정 파일에 저장되지 않음)" />
+                  <button id="btnThreadsSaveToken" class="btn-secondary compact" type="button">토큰 저장</button>
+                </div>
+              </div>
+              <div class="row-inline">
+                <button id="btnThreadsTest" class="btn-outline compact" type="button">연결 · 한도 확인</button>
+                <button id="btnThreadsRefresh" class="btn-outline compact" type="button">토큰 갱신 (60일)</button>
+                <button id="btnThreadsDeleteToken" class="btn-ghost danger compact" type="button">연결 해제</button>
+              </div>
+              <div id="threadsApiStatus" class="status-pill idle">미연결 — 토큰 저장 후 [연결 · 한도 확인]을 눌러 계정을 연동하세요.</div>
+              <div class="muted" style="font-size:11.5px;margin-top:4px;line-height:1.45">
+                필수 권한: <code>threads_basic</code>, <code>threads_content_publish</code>, <code>threads_manage_replies</code>(답글). 비공개 계정은 토큰을 갱신해도 90일마다 재동의가 필요합니다.
+              </div>
+
+              <div class="divider"></div>
+              <h3 class="sub-heading">쿠팡파트너스 · 네이버 쇼핑 커넥트 기본 링크</h3>
+              <div class="field-group">
+                <label class="field-label" for="cfgCoupangPartnerLink">쿠팡파트너스 기본 링크</label>
+                <input id="cfgCoupangPartnerLink" class="input-field" type="url" placeholder="https://link.coupang.com/... 또는 https://coupa.ng/..." />
+              </div>
+              <div class="field-group">
+                <label class="field-label" for="cfgNaverCreatorLink">네이버 쇼핑 커넥트 · 크리에이터샵 기본 링크 <span class="muted">(선택)</span></label>
+                <input id="cfgNaverCreatorLink" class="input-field" type="url" placeholder="https://naver.me/..." />
+              </div>
+              <div class="muted" style="font-size:11.5px;line-height:1.45">
+                저장한 기본 링크는 <strong>[제휴 · 커머스 스튜디오]</strong>에서 [설정 기본 링크 불러오기] 버튼으로 바로 불러올 수 있습니다.
+              </div>
+
+              <div class="divider"></div>
+              <h3 class="sub-heading">쿠팡파트너스 Open API (상품 검색 · 골드박스 · 딥링크)</h3>
+              <div class="row-2">
+                <div class="field-group">
+                  <label class="field-label" for="cfgCoupangAccessKey">Access Key</label>
+                  <input id="cfgCoupangAccessKey" class="input-field" type="text" placeholder="쿠팡 파트너스 Access Key" />
+                </div>
+                <div class="field-group">
+                  <label class="field-label" for="cfgCoupangSecretKey">Secret Key <span class="muted">(OS 저장소 전용)</span></label>
+                  <input id="cfgCoupangSecretKey" class="input-field" type="password" placeholder="Secret Key (평문 저장 안 됨)" />
+                </div>
+              </div>
+              <div class="field-group">
+                <label class="field-label" for="cfgCoupangSubId">채널 Sub ID <span class="muted">(선택 · 수익 추적 구분용)</span></label>
+                <input id="cfgCoupangSubId" class="input-field" type="text" placeholder="예: postreel_blog" />
+              </div>
+              <div class="row-inline">
+                <button id="btnCoupangSaveKeys" class="btn-secondary compact" type="button">API 키 안전 저장</button>
+                <button id="btnCoupangDeleteKeys" class="btn-ghost danger compact" type="button">API 키 삭제</button>
+              </div>
+              <div id="coupangApiStatus" class="status-pill idle">미설정 — 쿠팡파트너스 최종 승인(매출 15만 원) 후 발급받은 Access/Secret Key를 입력하세요.</div>
+
+              <div class="divider"></div>
               <h3 class="sub-heading">앱 버전 및 자동 업데이트 (GitHub Releases)</h3>
               <div class="row-inline">
-                <span class="muted">현재 버전: <strong>v0.1.7</strong></span>
+                <span class="muted">현재 버전: <strong>v0.1.8</strong></span>
                 <button id="btnCheckUpdate" class="btn-outline compact" type="button">업데이트 확인</button>
               </div>
               <div id="updateStatus" class="status-pill idle">앱 실행 시 자동으로 새 버전을 확인합니다.</div>

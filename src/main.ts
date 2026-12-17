@@ -1,8 +1,13 @@
 import {
+  type AffiliateDraftData,
+  type AffiliateProgram,
   type AppStateData,
   type BlogDraft,
   type BlogDraftSummary,
   type BlogProfile,
+  type CoupangApiStatus,
+  type CoupangDeeplinkResult,
+  type CoupangProductItem,
   type LoginCheckResult,
   type PhotoItem,
   type PhotoLayout,
@@ -11,10 +16,36 @@ import {
   type RelayPayload,
   type RelayServerInfo,
   type Storyboard,
+  type ThreadsConnectionResult,
+  type ThreadsContainerCreateResult,
+  type ThreadsDraftData,
+  type ThreadsPublishOutcome,
+  type ThreadsPublishState,
+  type ThreadsRefreshResult,
   isTauriEnv,
   tauriInvoke,
   tauriListen,
 } from './modules/types';
+import {
+  DEFAULT_CTA_LABEL,
+  DISCLOSURE_TEXT,
+  PROGRAM_LABEL,
+  THREADS_MAX_CHARS,
+  buildBlogCopyText,
+  buildThreadsFinalBody,
+  buildThreadsFinalReply,
+  countThreadsChars,
+  createEmptyAffiliateState,
+  createEmptyThreadsPublishState,
+  createEmptyThreadsState,
+  getEffectiveDisclosure,
+  hasActiveAffiliateLink,
+  requiresAffiliatePublishGuard,
+  sanitizeAffiliateDraft,
+  sanitizeThreadsDraft,
+  seedThreadsDraftFromStoryboard,
+  validateAffiliateUrl,
+} from './modules/affiliate';
 import {
   CATEGORY_PRESETS,
   INDUSTRY_PRESETS,
@@ -75,6 +106,11 @@ const DEFAULT_PROFILE: BlogProfile = {
   cardImageDataUrl: '',
   naverBlogId: '',
   tistoryBlogName: '',
+  threadsUserId: '',
+  threadsHandle: '',
+  coupangPartnerLink: '',
+  coupangSubId: '',
+  naverCreatorLink: '',
   styleGuide: '',
   styleSourceUrl: '',
   cardTheme: 'modern-dark',
@@ -95,7 +131,14 @@ let photos: PhotoItem[] = [];
 let refPages: RefPage[] = [];
 let currentStoryboard: Storyboard | null = null;
 let currentDraftId = '';
+let activeView: 'blog' | 'affiliate' | 'reels' | 'settings' = 'blog';
 let previewMode: 'visual' | 'mobile' = 'visual';
+let affPreviewMode: 'visual' | 'mobile' | 'threads' = 'visual';
+let selectedAffProgram: AffiliateProgram = 'coupang';
+let affiliateState: AffiliateDraftData = createEmptyAffiliateState();
+let threadsState: ThreadsDraftData = createEmptyThreadsState();
+let isThreadsPublishing = false;
+let completedBlogPlatforms = new Set<string>();
 
 let reelState: ReelState | null = null;
 let reelRafId = 0;
@@ -209,6 +252,11 @@ function syncSettingsForm() {
   populateModelDropdown(DEFAULT_MODEL_OPTIONS, appState.geminiModel || 'gemini-3.5-flash-lite');
   $<HTMLInputElement>('cfgNaverId').value = p.naverBlogId || '';
   $<HTMLInputElement>('cfgTistoryName').value = p.tistoryBlogName || '';
+  $<HTMLInputElement>('cfgCoupangPartnerLink').value = p.coupangPartnerLink || '';
+  $<HTMLInputElement>('cfgCoupangSubId').value = p.coupangSubId || '';
+  $<HTMLInputElement>('cfgNaverCreatorLink').value = p.naverCreatorLink || '';
+  syncThreadsSettingsStatus();
+  syncCoupangApiStatus();
   $<HTMLInputElement>('cfgProfileName').value = p.profileName || '';
   $<HTMLSelectElement>('cfgPersonaMode').value = p.personaMode || 'business';
   $<HTMLInputElement>('cfgBrandName').value = p.brandName || '';
@@ -237,14 +285,38 @@ function escapeHtml(s: string): string {
 
 // ── 네비게이션 ──────────────────────────────────────────────────────────────
 
-function switchView(viewId: 'blog' | 'reels' | 'settings') {
+function switchView(viewId: 'blog' | 'affiliate' | 'reels' | 'settings') {
+  activeView = viewId;
   document.querySelectorAll('.nav-item').forEach((btn) => {
     btn.classList.toggle('is-active', (btn as HTMLElement).dataset.view === viewId);
   });
   document.querySelectorAll('.view-pane').forEach((pane) => {
     pane.classList.toggle('is-active', pane.id === `view-${viewId}`);
   });
-  if (viewId === 'reels' && !reelState && currentStoryboard) {
+  if (viewId === 'affiliate') {
+    if (!affiliateState.enabled) {
+      affiliateState.enabled = true;
+      if (!affiliateState.item) {
+        const prof = getActiveProfile();
+        const defUrl =
+          selectedAffProgram === 'coupang'
+            ? (prof.coupangPartnerLink || '').trim()
+            : (prof.naverCreatorLink || '').trim();
+        affiliateState.item = {
+          program: selectedAffProgram,
+          url: defUrl,
+          productName: '',
+          priceNote: '',
+          ctaLabel: DEFAULT_CTA_LABEL[selectedAffProgram],
+          programConfirmed: false,
+        };
+      }
+      syncAffiliateUiFromState();
+    }
+    renderBlogPreview();
+  } else if (viewId === 'blog') {
+    renderBlogPreview();
+  } else if (viewId === 'reels' && !reelState && currentStoryboard) {
     initReelsFromCurrentBlog();
   }
 }
@@ -318,7 +390,7 @@ function maybeAutoDetectCategory() {
 function renderPhotoThumbs() {
   $('photoCountLabel').textContent = `(${photos.length}장 · 사진 없이도 생성 가능)`;
   const grid = $('photoThumbGrid');
-  grid.innerHTML = photos
+  const thumbsHtml = photos
     .map(
       (p, idx) => `
       <div class="thumb-item">
@@ -327,6 +399,11 @@ function renderPhotoThumbs() {
       </div>`
     )
     .join('');
+  grid.innerHTML = thumbsHtml;
+  const affCount = document.getElementById('affPhotoCountLabel');
+  const affGrid = document.getElementById('affPhotoThumbGrid');
+  if (affCount) affCount.textContent = `(${photos.length}장 · 없어도 생성 가능)`;
+  if (affGrid) affGrid.innerHTML = thumbsHtml;
 }
 
 function renderRefList() {
@@ -424,6 +501,10 @@ async function handleGenerateBlog() {
     }
 
     currentStoryboard = storyboard;
+    completedBlogPlatforms.clear();
+    if (!threadsState.bodyText.trim()) {
+      threadsState = seedThreadsDraftFromStoryboard(storyboard, affiliateState);
+    }
     renderBlogPreview();
     showToast(`원고 생성 완료 (${usedModel})`);
   } catch (err) {
@@ -435,18 +516,825 @@ async function handleGenerateBlog() {
   }
 }
 
+// ── 제휴 링크 & 스레드 초안 상태 동기화 (전용 탭: 제휴 · 커머스 스튜디오) ──────
+
+function updateAffiliateFeedbackUi() {
+  const feedbackEl = $('affiliateUrlFeedback');
+  const badgeEl = $('affiliateUrlBadge');
+  const disclosureEl = $('affiliateDisclosurePreview');
+  const prog: AffiliateProgram = affiliateState.item?.program || selectedAffProgram;
+
+  disclosureEl.textContent = DISCLOSURE_TEXT[prog];
+
+  const rawUrl = affiliateState.item?.url?.trim() || '';
+  if (!rawUrl) {
+    feedbackEl.style.display = 'none';
+    badgeEl.className = 'aff-verify-pill is-idle';
+    badgeEl.textContent = '입력 대기';
+    return;
+  }
+
+  const check = validateAffiliateUrl(rawUrl);
+  feedbackEl.style.display = 'block';
+  if (!check.valid) {
+    badgeEl.className = 'aff-verify-pill is-error';
+    badgeEl.textContent = 'URL 오류';
+    feedbackEl.className = 'inline-feedback is-error';
+    feedbackEl.textContent = check.error || '유효하지 않은 URL입니다.';
+  } else if (check.hint) {
+    badgeEl.className = 'aff-verify-pill is-warn';
+    badgeEl.textContent = '발급 링크 확인 필요';
+    feedbackEl.className = 'inline-feedback is-warn';
+    feedbackEl.textContent = check.hint;
+  } else {
+    badgeEl.className = 'aff-verify-pill is-ok';
+    badgeEl.textContent = '원문 추적 파라미터 보존';
+    feedbackEl.className = 'inline-feedback is-ok';
+    feedbackEl.textContent = `${PROGRAM_LABEL[prog]} 전용 링크 형식 확인 완료`;
+  }
+}
+
+function syncAffiliateUiFromState() {
+  const item = affiliateState.item;
+  const prog: AffiliateProgram = item?.program || selectedAffProgram;
+  selectedAffProgram = prog;
+
+  document.querySelectorAll<HTMLButtonElement>('[data-aff-program]').forEach((btn) => {
+    btn.classList.toggle('is-active', btn.dataset.affProgram === prog);
+  });
+  const isCoupang = prog === 'coupang';
+  const searchBox = document.getElementById('coupangApiSearchBox');
+  const dlBtn = document.getElementById('btnConvertDeeplink');
+  if (searchBox) searchBox.style.display = isCoupang ? 'flex' : 'none';
+  if (dlBtn) dlBtn.style.display = isCoupang ? 'inline-flex' : 'none';
+
+  $<HTMLInputElement>('affiliateUrlInput').value = item?.url || '';
+  $<HTMLInputElement>('affiliateProductInput').value = item?.productName || '';
+  $<HTMLInputElement>('affiliatePriceNoteInput').value = item?.priceNote || '';
+  const ctaInput = $<HTMLInputElement>('affiliateCtaInput');
+  ctaInput.value = item?.ctaLabel || DEFAULT_CTA_LABEL[prog];
+  ctaInput.placeholder = DEFAULT_CTA_LABEL[prog];
+  $<HTMLInputElement>('affiliateConfirmCheck').checked = Boolean(item?.programConfirmed);
+
+  updateAffiliateFeedbackUi();
+}
+
+function syncAffiliateStateFromUi(opts?: { fromUrlInput?: boolean; newProgram?: AffiliateProgram }) {
+  const urlInput = $<HTMLInputElement>('affiliateUrlInput');
+  const productInput = $<HTMLInputElement>('affiliateProductInput');
+  const priceNoteInput = $<HTMLInputElement>('affiliatePriceNoteInput');
+  const ctaInput = $<HTMLInputElement>('affiliateCtaInput');
+  const confirmCheck = $<HTMLInputElement>('affiliateConfirmCheck');
+
+  let program: AffiliateProgram = opts?.newProgram || selectedAffProgram;
+  const rawUrl = urlInput.value.trim();
+
+  if (opts?.fromUrlInput && rawUrl) {
+    const check = validateAffiliateUrl(rawUrl);
+    if (check.suggestedProgram && check.suggestedProgram !== program) {
+      const prevDefaultCta = DEFAULT_CTA_LABEL[program];
+      program = check.suggestedProgram;
+      if (!ctaInput.value.trim() || ctaInput.value.trim() === prevDefaultCta) {
+        ctaInput.value = DEFAULT_CTA_LABEL[program];
+      }
+      ctaInput.placeholder = DEFAULT_CTA_LABEL[program];
+      confirmCheck.checked = false;
+    }
+  }
+
+  if (opts?.newProgram && opts.newProgram !== selectedAffProgram) {
+    const prevDefaultCta = DEFAULT_CTA_LABEL[selectedAffProgram];
+    if (!ctaInput.value.trim() || ctaInput.value.trim() === prevDefaultCta) {
+      ctaInput.value = DEFAULT_CTA_LABEL[program];
+    }
+    ctaInput.placeholder = DEFAULT_CTA_LABEL[program];
+    confirmCheck.checked = false;
+  }
+
+  selectedAffProgram = program;
+  document.querySelectorAll<HTMLButtonElement>('[data-aff-program]').forEach((btn) => {
+    btn.classList.toggle('is-active', btn.dataset.affProgram === program);
+  });
+  const isCoupang = program === 'coupang';
+  const searchBox = document.getElementById('coupangApiSearchBox');
+  const dlBtn = document.getElementById('btnConvertDeeplink');
+  if (searchBox) searchBox.style.display = isCoupang ? 'flex' : 'none';
+  if (dlBtn) dlBtn.style.display = isCoupang ? 'inline-flex' : 'none';
+
+  affiliateState = {
+    enabled: true,
+    keepDisclosureWithoutLink: false,
+    customDisclosureText: '',
+    item: {
+      program,
+      url: rawUrl,
+      productName: productInput.value,
+      priceNote: priceNoteInput.value,
+      ctaLabel: ctaInput.value,
+      programConfirmed: confirmCheck.checked,
+    },
+  };
+
+  updateAffiliateFeedbackUi();
+  renderBlogPreview();
+}
+
+function resetAffiliateAndThreadsState() {
+  affiliateState = createEmptyAffiliateState();
+  threadsState = createEmptyThreadsState();
+  completedBlogPlatforms.clear();
+  if (activeView === 'affiliate') {
+    const prof = getActiveProfile();
+    const defUrl =
+      selectedAffProgram === 'coupang'
+        ? (prof.coupangPartnerLink || '').trim()
+        : (prof.naverCreatorLink || '').trim();
+    affiliateState.enabled = true;
+    affiliateState.item = {
+      program: selectedAffProgram,
+      url: defUrl,
+      productName: '',
+      priceNote: '',
+      ctaLabel: DEFAULT_CTA_LABEL[selectedAffProgram],
+      programConfirmed: false,
+    };
+  }
+  const affMemo = document.getElementById('affiliateMemoInput') as HTMLTextAreaElement | null;
+  if (affMemo) affMemo.value = '';
+  syncAffiliateUiFromState();
+}
+
+async function handleGenerateAffBlog() {
+  if (!appState.geminiApiKey.trim()) {
+    showToast('먼저 [프로필 · 연동 설정]에서 Gemini API Key를 등록해 주세요.');
+    switchView('settings');
+    return;
+  }
+  syncAffiliateStateFromUi();
+  const item = affiliateState.item;
+  const productName = item?.productName.trim() || '';
+  const priceNote = item?.priceNote?.trim() || '';
+  const affMemo = $<HTMLTextAreaElement>('affiliateMemoInput').value.trim();
+
+  if (!productName && !affMemo && !photos.length) {
+    showToast('상품명 또는 실사용 메모를 입력해 주세요.');
+    return;
+  }
+
+  const btn = $<HTMLButtonElement>('btnGenerateAffBlog');
+  btn.disabled = true;
+  let sec = 0;
+  let phase = '제휴 전용 AI 원고 생성 중';
+  const tick = () => {
+    btn.textContent = `${phase} (${sec}초)...`;
+  };
+  tick();
+  const timer = window.setInterval(() => {
+    sec++;
+    tick();
+  }, 1000);
+
+  try {
+    const profile = getActiveProfile();
+    const progName = PROGRAM_LABEL[selectedAffProgram];
+    const topic = productName ? `${productName} 실사용 리뷰 및 추천 포인트` : `${progName} 추천 상품 리뷰`;
+    const mergedMemo = [
+      productName ? `상품명: ${productName}` : '',
+      priceNote ? `가격·혜택 정보(입력 근거): ${priceNote}` : '',
+      affMemo ? `실사용·강조 메모: ${affMemo}` : '',
+      '주의: 입력되지 않은 가격·할인율·효능·체험은 지어내지 말고, 입력된 정보와 사진 기반으로 객관적이고 신뢰감 있게 작성하세요.',
+    ]
+      .filter(Boolean)
+      .join('\n');
+
+    const { storyboard, usedModel } = await generateStoryboard({
+      apiKey: appState.geminiApiKey.trim(),
+      preferredModel: appState.geminiModel,
+      profile,
+      industryId: 'commerce',
+      customIndustry: '',
+      categoryId: 'review',
+      topic,
+      rawTopic: topic,
+      memo: mergedMemo,
+      photos,
+      refPages: [],
+    });
+
+    appState.geminiModel = usedModel;
+    currentStoryboard = storyboard;
+    completedBlogPlatforms.clear();
+    threadsState = seedThreadsDraftFromStoryboard(storyboard, affiliateState);
+    renderBlogPreview();
+    showToast(`제휴 전용 원고 생성 완료 (${usedModel})`);
+  } catch (err) {
+    showToast(`생성 오류: ${err instanceof Error ? err.message : String(err)}`);
+  } finally {
+    window.clearInterval(timer);
+    btn.disabled = false;
+    btn.textContent = '제휴 전용 AI 원고 생성';
+  }
+}
+
+function validateAffiliateBeforeCopy(): string | null {
+  if (!affiliateState.enabled) return null;
+  const item = affiliateState.item;
+  if (!item || !item.url.trim()) {
+    return '제휴 링크 사용이 켜져 있습니다. 발급받은 제휴 URL을 입력하거나 사용을 해제해 주세요.';
+  }
+  const urlCheck = validateAffiliateUrl(item.url);
+  if (!urlCheck.valid) {
+    return urlCheck.error || '유효하지 않은 제휴 링크 URL입니다.';
+  }
+  if (!item.productName.trim()) {
+    return '제휴 상품명을 입력해 주세요.';
+  }
+  if (!item.programConfirmed) {
+    return '선택한 제휴 프로그램에서 직접 발급한 링크인지 확인 체크박스를 선택해 주세요.';
+  }
+  return null;
+}
+
+function setCoupangApiStatusUI(kind: 'idle' | 'ok' | 'err', msg: string) {
+  const el = $('coupangApiStatus');
+  el.className = `status-pill ${kind}`;
+  el.textContent = msg;
+}
+
+async function syncCoupangApiStatus() {
+  const p = getActiveProfile();
+  $<HTMLInputElement>('cfgCoupangAccessKey').value = '';
+  $<HTMLInputElement>('cfgCoupangSecretKey').value = '';
+  if (!isTauriEnv()) {
+    setCoupangApiStatusUI('idle', 'Tauri 데스크톱 환경에서만 OS 자격 증명 저장소와 연동됩니다.');
+    return;
+  }
+  try {
+    const st = await tauriInvoke<CoupangApiStatus>('get_coupang_api_status', { profileId: p.id });
+    setCoupangApiStatusUI(st.configured ? 'ok' : 'idle', st.message);
+  } catch {
+    setCoupangApiStatusUI('idle', '쿠팡 Open API 상태를 확인하지 못했습니다.');
+  }
+}
+
+let lastCoupangSearchItems: CoupangProductItem[] = [];
+
+function renderCoupangSearchResults(items: CoupangProductItem[]) {
+  lastCoupangSearchItems = items;
+  const box = $('coupangSearchResults');
+  if (!items.length) {
+    box.style.display = 'block';
+    box.innerHTML = '<div class="muted" style="font-size:12px;padding:4px 2px">검색된 상품이 없습니다.</div>';
+    return;
+  }
+  box.style.display = 'flex';
+  box.innerHTML = items
+    .map(
+      (item, idx) => `
+      <div class="coupang-result-item">
+        ${item.productImage ? `<img class="coupang-thumb" src="${escapeHtml(item.productImage)}" alt="" />` : ''}
+        <div class="coupang-meta">
+          <div class="coupang-name" title="${escapeHtml(item.productName)}">${escapeHtml(item.productName)}</div>
+          <div class="coupang-price-row">
+            <strong>${item.productPrice > 0 ? `${item.productPrice.toLocaleString('ko-KR')}원` : '가격 확인'}</strong>
+            ${item.isRocket ? '<span class="coupang-rocket-pill">로켓배송</span>' : ''}
+            ${!item.isRocket && item.isFreeShipping ? '<span class="muted">무료배송</span>' : ''}
+          </div>
+        </div>
+        <button class="btn-outline compact" data-pick-coupang="${idx}" type="button">적용</button>
+      </div>`
+    )
+    .join('');
+}
+
+async function handleCoupangSearch(mode: 'search' | 'goldbox') {
+  const profile = getActiveProfile();
+  const subId = (profile.coupangSubId || '').trim() || null;
+  const searchBtn = $<HTMLButtonElement>('btnCoupangSearch');
+  const goldBtn = $<HTMLButtonElement>('btnCoupangGoldbox');
+  const box = $('coupangSearchResults');
+
+  if (mode === 'search' && !$<HTMLInputElement>('coupangSearchInput').value.trim()) {
+    showToast('검색할 쿠팡 상품 키워드를 입력해 주세요.');
+    return;
+  }
+
+  searchBtn.disabled = true;
+  goldBtn.disabled = true;
+  box.style.display = 'block';
+  box.innerHTML = '<div class="muted" style="font-size:12px;padding:4px 2px">쿠팡 파트너스 API 조회 중...</div>';
+
+  try {
+    const items =
+      mode === 'search'
+        ? await tauriInvoke<CoupangProductItem[]>('coupang_search_products', {
+            profileId: profile.id,
+            keyword: $<HTMLInputElement>('coupangSearchInput').value.trim(),
+            limit: 8,
+            subId,
+          })
+        : await tauriInvoke<CoupangProductItem[]>('coupang_get_goldbox', {
+            profileId: profile.id,
+            subId,
+          });
+    renderCoupangSearchResults(items);
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    box.innerHTML = `<div class="inline-feedback is-error">${escapeHtml(msg)}</div>`;
+    showToast(msg);
+  } finally {
+    searchBtn.disabled = false;
+    goldBtn.disabled = false;
+  }
+}
+
+async function handleConvertCoupangDeeplink() {
+  const urlInput = $<HTMLInputElement>('affiliateUrlInput');
+  const raw = urlInput.value.trim();
+  if (!raw) {
+    showToast('먼저 변환할 쿠팡 상품 URL을 입력해 주세요.');
+    return;
+  }
+  const btn = $<HTMLButtonElement>('btnConvertDeeplink');
+  btn.disabled = true;
+  btn.textContent = '변환 중...';
+  try {
+    const profile = getActiveProfile();
+    const res = await tauriInvoke<CoupangDeeplinkResult>('coupang_convert_deeplink', {
+      profileId: profile.id,
+      coupangUrl: raw,
+      subId: (profile.coupangSubId || '').trim() || null,
+    });
+    urlInput.value = res.shortenUrl;
+    $<HTMLInputElement>('affiliateConfirmCheck').checked = true;
+    syncAffiliateStateFromUi({ fromUrlInput: true });
+    showToast('쿠팡파트너스 제휴 딥링크로 변환했습니다.');
+  } catch (err) {
+    showToast(`딥링크 변환 오류: ${err instanceof Error ? err.message : String(err)}`);
+  } finally {
+    btn.disabled = false;
+    btn.textContent = '딥링크 변환';
+  }
+}
+
+function setThreadsStatusUI(kind: 'idle' | 'ok' | 'err', msg: string) {
+  const el = $('threadsApiStatus');
+  el.className = `status-pill ${kind}`;
+  el.textContent = msg;
+}
+
+async function syncThreadsSettingsStatus() {
+  const p = getActiveProfile();
+  const tokInput = $<HTMLInputElement>('cfgThreadsToken');
+  tokInput.value = '';
+  if (!isTauriEnv()) {
+    setThreadsStatusUI('idle', 'Tauri 데스크톱 환경에서만 OS 자격 증명 저장소와 연동됩니다.');
+    return;
+  }
+  const hasTok = await tauriInvoke<boolean>('has_threads_token', { profileId: p.id }).catch(() => false);
+  if (hasTok && p.threadsUserId?.trim()) {
+    const handle = p.threadsHandle?.trim() ? `@${p.threadsHandle.trim()}` : p.threadsUserId.trim();
+    setThreadsStatusUI('ok', `연결됨 (${handle}) — 토큰은 OS 자격 증명 저장소에 안전 보관 중`);
+  } else if (hasTok) {
+    setThreadsStatusUI('idle', '토큰 저장됨 — [연결 · 한도 확인]을 눌러 Threads 계정을 확인해 주세요.');
+  } else {
+    setThreadsStatusUI('idle', '미연결 — 토큰 저장 후 [연결 · 한도 확인]을 눌러 계정을 연동하세요.');
+  }
+}
+
+async function persistCurrentDraftSilently() {
+  if (!isTauriEnv() || !currentStoryboard) return;
+  const draft: BlogDraft = {
+    id: currentDraftId,
+    title: currentStoryboard.title,
+    industry: $<HTMLSelectElement>('industrySelect').value,
+    category: selectedCategoryId,
+    topic: $<HTMLInputElement>('topicInput').value,
+    memo: $<HTMLTextAreaElement>('memoInput').value,
+    profileId: getActiveProfile().id,
+    storyboard: currentStoryboard,
+    photos,
+    affiliate: affiliateState,
+    threads: threadsState,
+    updatedAt: '',
+  };
+  try {
+    const saved = await tauriInvoke<BlogDraftSummary>('save_draft', { draft });
+    currentDraftId = saved.id;
+    refreshDraftBadge();
+  } catch {
+    // ignore silent persistence error; user still sees live state
+  }
+}
+
+function getScopedThreadsPublishState(accountUserId: string): ThreadsPublishState {
+  const existing = threadsState.publishState;
+  if (existing && existing.accountUserId === accountUserId) {
+    return existing;
+  }
+  const fresh = createEmptyThreadsPublishState(accountUserId);
+  threadsState.publishState = fresh;
+  return fresh;
+}
+
+async function handlePublishThreadsRoot() {
+  if (isThreadsPublishing) return;
+  const profile = getActiveProfile();
+  const userId = (profile.threadsUserId || '').trim();
+  if (!userId) {
+    showToast('먼저 [프로필 · 연동 설정]에서 Threads 토큰을 저장하고 연결 확인을 진행해 주세요.');
+    return;
+  }
+  const affErr = validateAffiliateBeforeCopy();
+  if (affErr) {
+    showToast(affErr);
+    return;
+  }
+  const finalBody = buildThreadsFinalBody(threadsState, affiliateState);
+  if (!finalBody) {
+    showToast('게시할 스레드 본문이 비어 있습니다.');
+    return;
+  }
+  if (countThreadsChars(finalBody) > THREADS_MAX_CHARS) {
+    showToast(`스레드 본문이 ${THREADS_MAX_CHARS}자를 초과했습니다. 길이를 줄여 주세요.`);
+    return;
+  }
+
+  const ps = getScopedThreadsPublishState(userId);
+  if (ps.rootStatus === 'published' && ps.rootPostId) {
+    showToast('이미 이 계정에 본문이 게시되었습니다. 중복 게시를 방지합니다.');
+    return;
+  }
+
+  isThreadsPublishing = true;
+  renderBlogPreview();
+  try {
+    let creationId = ps.rootStatus === 'unknown' && ps.rootCreationId ? ps.rootCreationId : '';
+    if (!creationId) {
+      const created = await tauriInvoke<ThreadsContainerCreateResult>('create_threads_container', {
+        profileId: profile.id,
+        userId,
+        text: finalBody,
+        replyToId: null,
+      });
+      creationId = created.creationId;
+      // 게시 요청 전에 creation_id를 원자적으로 저장하여 타임아웃·재시작 시 중복 생성 방지
+      ps.rootCreationId = creationId;
+      ps.rootStatus = 'unknown';
+      ps.lastError = undefined;
+      ps.updatedAt = new Date().toISOString();
+      await persistCurrentDraftSilently();
+    }
+
+    const outcome = await tauriInvoke<ThreadsPublishOutcome>('publish_threads_container', {
+      profileId: profile.id,
+      userId,
+      creationId,
+    });
+
+    ps.rootStatus = outcome.status;
+    if (outcome.postId) ps.rootPostId = outcome.postId;
+    ps.lastError = outcome.error || undefined;
+    ps.updatedAt = new Date().toISOString();
+    await persistCurrentDraftSilently();
+    showToast(outcome.message);
+  } catch (err) {
+    ps.rootStatus = ps.rootCreationId ? 'unknown' : 'failed';
+    ps.lastError = err instanceof Error ? err.message : String(err);
+    ps.updatedAt = new Date().toISOString();
+    await persistCurrentDraftSilently();
+    showToast(`스레드 본문 게시 오류: ${ps.lastError}`);
+  } finally {
+    isThreadsPublishing = false;
+    renderBlogPreview();
+  }
+}
+
+async function handlePublishThreadsReply() {
+  if (isThreadsPublishing) return;
+  const profile = getActiveProfile();
+  const userId = (profile.threadsUserId || '').trim();
+  if (!userId) {
+    showToast('먼저 [프로필 · 연동 설정]에서 Threads 계정을 연결해 주세요.');
+    return;
+  }
+  const ps = getScopedThreadsPublishState(userId);
+  if (ps.rootStatus !== 'published' || !ps.rootPostId) {
+    showToast('먼저 스레드 본문 게시를 완료해 주세요.');
+    return;
+  }
+  if (ps.replyStatus === 'published' && ps.replyPostId) {
+    showToast('이미 첫 답글이 게시되었습니다. 중복 게시를 방지합니다.');
+    return;
+  }
+  if (threadsState.includeReplyLink && affiliateState.enabled) {
+    const affErr = validateAffiliateBeforeCopy();
+    if (affErr) {
+      showToast(affErr);
+      return;
+    }
+  }
+  const finalReply = buildThreadsFinalReply(threadsState, affiliateState);
+  if (!finalReply) {
+    showToast('게시할 첫 답글 내용이 비어 있습니다.');
+    return;
+  }
+  if (countThreadsChars(finalReply) > THREADS_MAX_CHARS) {
+    showToast(`스레드 첫 답글이 ${THREADS_MAX_CHARS}자를 초과했습니다. 길이를 줄여 주세요.`);
+    return;
+  }
+
+  isThreadsPublishing = true;
+  renderBlogPreview();
+  try {
+    let creationId = ps.replyStatus === 'unknown' && ps.replyCreationId ? ps.replyCreationId : '';
+    if (!creationId) {
+      const created = await tauriInvoke<ThreadsContainerCreateResult>('create_threads_container', {
+        profileId: profile.id,
+        userId,
+        text: finalReply,
+        replyToId: ps.rootPostId,
+      });
+      creationId = created.creationId;
+      ps.replyCreationId = creationId;
+      ps.replyStatus = 'unknown';
+      ps.lastError = undefined;
+      ps.updatedAt = new Date().toISOString();
+      await persistCurrentDraftSilently();
+    }
+
+    const outcome = await tauriInvoke<ThreadsPublishOutcome>('publish_threads_container', {
+      profileId: profile.id,
+      userId,
+      creationId,
+    });
+
+    ps.replyStatus = outcome.status;
+    if (outcome.postId) ps.replyPostId = outcome.postId;
+    ps.lastError = outcome.error || undefined;
+    ps.updatedAt = new Date().toISOString();
+    await persistCurrentDraftSilently();
+    showToast(outcome.message);
+  } catch (err) {
+    ps.replyStatus = ps.replyCreationId ? 'unknown' : 'failed';
+    ps.lastError = err instanceof Error ? err.message : String(err);
+    ps.updatedAt = new Date().toISOString();
+    await persistCurrentDraftSilently();
+    showToast(`스레드 답글 게시 오류: ${ps.lastError}`);
+  } finally {
+    isThreadsPublishing = false;
+    renderBlogPreview();
+  }
+}
+
+function renderThreadsPreview(canvas: HTMLElement) {
+  const finalBody = buildThreadsFinalBody(threadsState, affiliateState);
+  const finalReply = buildThreadsFinalReply(threadsState, affiliateState);
+  const bodyCount = countThreadsChars(finalBody);
+  const replyCount = countThreadsChars(finalReply);
+  const bodyOver = bodyCount > THREADS_MAX_CHARS;
+  const replyOver = replyCount > THREADS_MAX_CHARS;
+  const hasAff = hasActiveAffiliateLink(affiliateState);
+
+  const profile = getActiveProfile();
+  const userId = (profile.threadsUserId || '').trim();
+  const handle = (profile.threadsHandle || '').trim();
+  const ps = userId && threadsState.publishState?.accountUserId === userId ? threadsState.publishState : null;
+
+  const rootStatus = ps?.rootStatus || 'idle';
+  const replyStatus = ps?.replyStatus || 'idle';
+  const rootLabel =
+    rootStatus === 'published'
+      ? `본문 게시 완료 (${ps?.rootPostId || ''})`
+      : rootStatus === 'unknown'
+        ? '본문 결과 미확인 (복구 필요)'
+        : rootStatus === 'failed'
+          ? '본문 게시 실패'
+          : '본문 미발행';
+  const replyLabel =
+    replyStatus === 'published'
+      ? `답글 게시 완료 (${ps?.replyPostId || ''})`
+      : replyStatus === 'unknown'
+        ? '답글 결과 미확인 (복구 필요)'
+        : replyStatus === 'failed'
+          ? '답글 게시 실패'
+          : '답글 미발행';
+
+  const rootBtnLabel = isThreadsPublishing
+    ? '처리 중...'
+    : rootStatus === 'unknown'
+      ? '본문 상태 복구 확인'
+      : rootStatus === 'published'
+        ? '본문 게시 완료'
+        : 'Threads 본문 게시';
+  const replyBtnLabel = isThreadsPublishing
+    ? '처리 중...'
+    : replyStatus === 'unknown'
+      ? '답글 상태 복구 확인'
+      : replyStatus === 'published'
+        ? '첫 답글 게시 완료'
+        : '첫 답글 게시';
+
+  canvas.innerHTML = `
+    <div class="threads-sheet">
+      <div class="threads-toolbar">
+        <div>
+          <div class="threads-card-title">스레드(Threads) 초안 · 전용 게시</div>
+          <div class="muted">본문과 첫 답글은 각각 500자(이모지 UTF-8 바이트 반영) 이내로 관리합니다.</div>
+        </div>
+        <button id="btnSeedThreadsFromBlog" class="btn-outline compact" type="button">현재 블로그 원고에서 채우기</button>
+      </div>
+
+      <div class="threads-api-bar">
+        <div class="threads-status-row">
+          <div>
+            <strong>연동 계정:</strong>
+            ${
+              userId
+                ? `<span>${escapeHtml(handle ? `@${handle}` : userId)}</span>`
+                : `<span class="muted">미연결</span> <button id="btnGoThreadsSettings" class="btn-link" type="button">설정에서 연결하기</button>`
+            }
+          </div>
+          <div class="row-inline">
+            <span class="threads-step-pill is-${rootStatus}">${escapeHtml(rootLabel)}</span>
+            <span class="threads-step-pill is-${replyStatus}">${escapeHtml(replyLabel)}</span>
+          </div>
+        </div>
+        <div class="row-inline">
+          <button id="btnPublishThreadsRoot" class="btn-primary compact" type="button" ${
+            isThreadsPublishing || !userId || rootStatus === 'published' ? 'disabled' : ''
+          }>${rootBtnLabel}</button>
+          <button id="btnPublishThreadsReply" class="btn-secondary compact" type="button" ${
+            isThreadsPublishing || !userId || rootStatus !== 'published' || replyStatus === 'published' ? 'disabled' : ''
+          }>${replyBtnLabel}</button>
+          ${
+            ps && (ps.rootCreationId || ps.rootPostId || ps.replyCreationId || ps.replyPostId)
+              ? `<button id="btnResetThreadsPublish" class="btn-link" type="button">게시 기록 초기화</button>`
+              : ''
+          }
+        </div>
+        ${
+          ps?.lastError
+            ? `<div class="inline-feedback is-error">${escapeHtml(ps.lastError)}</div>`
+            : ''
+        }
+      </div>
+
+      <div class="threads-card">
+        <div class="threads-card-head">
+          <span class="threads-card-title">1. 스레드 본문</span>
+          <div class="row-inline">
+            <span id="threadsBodyCounter" class="char-counter ${bodyOver ? 'is-over' : ''}">${bodyCount} / ${THREADS_MAX_CHARS}자</span>
+            <button id="btnCopyThreadsBody" class="btn-outline compact" type="button">스레드 본문 복사</button>
+          </div>
+        </div>
+        <textarea id="threadsBodyInput" class="textarea-field" rows="5" placeholder="블로그 핵심 요약 2~3줄을 입력하세요. 제휴 링크가 있으면 최상단 공정위 문구가 자동으로 포함됩니다.">${escapeHtml(threadsState.bodyText)}</textarea>
+        <div class="micro-label">실제 전송·복사될 최종 본문 (최상단 공정위 고지 포함)</div>
+        <div id="threadsBodyFinalPreview" class="threads-final-preview">${escapeHtml(finalBody || '(입력된 본문이 없습니다)')}</div>
+      </div>
+
+      <div class="threads-card">
+        <div class="threads-card-head">
+          <span class="threads-card-title">2. 첫 번째 답글 (제휴 링크 · 안내)</span>
+          <div class="row-inline">
+            <span id="threadsReplyCounter" class="char-counter ${replyOver ? 'is-over' : ''}">${replyCount} / ${THREADS_MAX_CHARS}자</span>
+            <button id="btnCopyThreadsReply" class="btn-outline compact" type="button">스레드 첫 답글 복사</button>
+          </div>
+        </div>
+        <label class="check-row compact-check">
+          <input id="threadsIncludeLinkCheck" type="checkbox" ${threadsState.includeReplyLink ? 'checked' : ''} ${hasAff ? '' : 'disabled'} />
+          <span>${hasAff ? '첫 답글에 제휴 링크 및 공정위 고지 반복 포함' : '제휴 링크를 입력하면 첫 답글에 자동 연결됩니다'}</span>
+        </label>
+        <textarea id="threadsReplyInput" class="textarea-field" rows="3" placeholder="예: 자세한 구성과 옵션은 아래 링크에서 확인해 보세요.">${escapeHtml(threadsState.replyText)}</textarea>
+        <div class="micro-label">실제 전송·복사될 최종 답글 (단독 노출 대비 고지 반복 + 원본 URL 보존)</div>
+        <div id="threadsReplyFinalPreview" class="threads-final-preview">${escapeHtml(finalReply || '(입력된 답글이 없습니다)')}</div>
+      </div>
+
+      <div class="threads-policy-note">
+        <strong>채널 정책 안내:</strong> 쿠팡파트너스는 Threads 활동 주소 등록이 필요합니다. 네이버 쇼핑 커넥트 공식 가이드에는 Threads가 명시되어 있지 않으므로, 운영 계정의 허용 채널 및 실적 인정 여부를 먼저 확인한 뒤 제휴 링크를 게시해 주세요.
+      </div>
+    </div>`;
+
+  const goSettingsBtn = document.getElementById('btnGoThreadsSettings');
+  if (goSettingsBtn) {
+    goSettingsBtn.addEventListener('click', () => switchView('settings'));
+  }
+  $('btnPublishThreadsRoot').addEventListener('click', handlePublishThreadsRoot);
+  $('btnPublishThreadsReply').addEventListener('click', handlePublishThreadsReply);
+  const resetPubBtn = document.getElementById('btnResetThreadsPublish');
+  if (resetPubBtn) {
+    resetPubBtn.addEventListener('click', async () => {
+      threadsState.publishState = null;
+      await persistCurrentDraftSilently();
+      renderBlogPreview();
+      showToast('이 초안의 Threads 게시 기록을 초기화했습니다.');
+    });
+  }
+
+  const refreshThreadsLive = () => {
+    const bFinal = buildThreadsFinalBody(threadsState, affiliateState);
+    const rFinal = buildThreadsFinalReply(threadsState, affiliateState);
+    const bCnt = countThreadsChars(bFinal);
+    const rCnt = countThreadsChars(rFinal);
+    const bCounter = $('threadsBodyCounter');
+    const rCounter = $('threadsReplyCounter');
+    bCounter.textContent = `${bCnt} / ${THREADS_MAX_CHARS}자`;
+    bCounter.classList.toggle('is-over', bCnt > THREADS_MAX_CHARS);
+    rCounter.textContent = `${rCnt} / ${THREADS_MAX_CHARS}자`;
+    rCounter.classList.toggle('is-over', rCnt > THREADS_MAX_CHARS);
+    $('threadsBodyFinalPreview').textContent = bFinal || '(입력된 본문이 없습니다)';
+    $('threadsReplyFinalPreview').textContent = rFinal || '(입력된 답글이 없습니다)';
+  };
+
+  $('btnSeedThreadsFromBlog').addEventListener('click', () => {
+    if (!currentStoryboard) {
+      showToast('먼저 블로그 원고를 생성해 주세요.');
+      return;
+    }
+    threadsState = seedThreadsDraftFromStoryboard(currentStoryboard, affiliateState);
+    renderBlogPreview();
+    showToast('현재 블로그 원고에서 스레드 초안을 채웠습니다.');
+  });
+
+  $('threadsBodyInput').addEventListener('input', (e) => {
+    threadsState.bodyText = (e.target as HTMLTextAreaElement).value;
+    refreshThreadsLive();
+  });
+
+  $('threadsReplyInput').addEventListener('input', (e) => {
+    threadsState.replyText = (e.target as HTMLTextAreaElement).value;
+    refreshThreadsLive();
+  });
+
+  $('threadsIncludeLinkCheck').addEventListener('change', (e) => {
+    threadsState.includeReplyLink = (e.target as HTMLInputElement).checked;
+    refreshThreadsLive();
+  });
+
+  $('btnCopyThreadsBody').addEventListener('click', async () => {
+    const err = validateAffiliateBeforeCopy();
+    if (err) {
+      showToast(err);
+      return;
+    }
+    const text = buildThreadsFinalBody(threadsState, affiliateState);
+    if (!text) {
+      showToast('복사할 스레드 본문이 비어 있습니다.');
+      return;
+    }
+    if (countThreadsChars(text) > THREADS_MAX_CHARS) {
+      showToast(`스레드 본문이 ${THREADS_MAX_CHARS}자를 초과했습니다. 길이를 줄여 주세요.`);
+      return;
+    }
+    await navigator.clipboard.writeText(text);
+    showToast('스레드 본문을 클립보드에 복사했습니다.');
+  });
+
+  $('btnCopyThreadsReply').addEventListener('click', async () => {
+    if (threadsState.includeReplyLink && affiliateState.enabled) {
+      const err = validateAffiliateBeforeCopy();
+      if (err) {
+        showToast(err);
+        return;
+      }
+    }
+    const text = buildThreadsFinalReply(threadsState, affiliateState);
+    if (!text) {
+      showToast('복사할 스레드 첫 답글이 비어 있습니다.');
+      return;
+    }
+    if (countThreadsChars(text) > THREADS_MAX_CHARS) {
+      showToast(`스레드 첫 답글이 ${THREADS_MAX_CHARS}자를 초과했습니다. 길이를 줄여 주세요.`);
+      return;
+    }
+    await navigator.clipboard.writeText(text);
+    showToast('스레드 첫 답글을 클립보드에 복사했습니다.');
+  });
+}
+
 // ── 비주얼 편집 · 미리보기 렌더링 ───────────────────────────────────────────
 
 function renderBlogPreview() {
-  const canvas = $('blogPreviewCanvas');
-  canvas.classList.toggle('mobile-mode', previewMode === 'mobile');
+  const isAffView = activeView === 'affiliate';
+  const canvas = $(isAffView ? 'affPreviewCanvas' : 'blogPreviewCanvas');
+  const mode = isAffView ? affPreviewMode : previewMode;
+  canvas.classList.toggle('mobile-mode', mode === 'mobile');
+
+  if (isAffView && mode === 'threads') {
+    renderThreadsPreview(canvas);
+    return;
+  }
 
   if (!currentStoryboard) {
-    canvas.innerHTML = `
-      <div class="empty-state">
-        <div class="empty-title">생성된 원고가 여기에 표시됩니다</div>
-        <p>좌측에서 업종과 글 유형을 고르고, 사진 또는 메모를 입력한 뒤 원고를 생성해 보세요.</p>
-      </div>`;
+    canvas.innerHTML = isAffView
+      ? `<div class="empty-state">
+           <div class="empty-title">제휴 전용 원고가 여기에 표시됩니다</div>
+           <p>좌측에서 쿠팡파트너스 또는 네이버 쇼핑 커넥트 링크와 상품명을 입력하고 [제휴 전용 AI 원고 생성]을 눌러 보세요.</p>
+         </div>`
+      : `<div class="empty-state">
+           <div class="empty-title">생성된 원고가 여기에 표시됩니다</div>
+           <p>좌측에서 업종과 글 유형을 고르고, 사진 또는 메모를 입력한 뒤 원고를 생성해 보세요.</p>
+         </div>`;
     return;
   }
 
@@ -493,6 +1381,28 @@ function renderBlogPreview() {
        </div>`
     : '';
 
+  const disclosureText = isAffView || hasActiveAffiliateLink(affiliateState)
+    ? getEffectiveDisclosure(affiliateState)
+    : null;
+  const disclosureHtml = disclosureText
+    ? `<div class="disclosure-banner">${escapeHtml(disclosureText)}</div>`
+    : '';
+
+  const activeAffItem = (isAffView || affiliateState.enabled) && affiliateState.item && (affiliateState.item.url.trim() || affiliateState.item.productName.trim())
+    ? affiliateState.item
+    : null;
+  const affiliateHtml = activeAffItem
+    ? `<div class="affiliate-preview-card">
+         <div class="affiliate-preview-head">
+           <span class="muted" style="font-size:12px;font-weight:600">추천 상품 바로가기</span>
+           <span class="affiliate-preview-badge">${escapeHtml(PROGRAM_LABEL[activeAffItem.program])}</span>
+         </div>
+         <div class="affiliate-preview-title">${escapeHtml(activeAffItem.productName.trim() || '상품명 미입력')}</div>
+         <span class="affiliate-preview-cta-btn">${escapeHtml(activeAffItem.ctaLabel.trim() || DEFAULT_CTA_LABEL[activeAffItem.program])}</span>
+         ${activeAffItem.url.trim() ? `<div class="affiliate-preview-url">${escapeHtml(activeAffItem.url.trim())}</div>` : ''}
+       </div>`
+    : '';
+
   const socialLinks = getProfileSocialLinks(getActiveProfile());
   const socialHtml = socialLinks.length
     ? `<div class="social-preview-box">
@@ -511,6 +1421,7 @@ function renderBlogPreview() {
   canvas.innerHTML = `
     <div class="article-sheet">
       <input id="editTitle" class="editable-title" value="${escapeHtml(sb.title)}" />
+      ${disclosureHtml}
       <textarea id="editIntro" class="editable-body">${escapeHtml((sb.intro_paragraphs || []).join('\n\n'))}</textarea>
       ${
         sb.spec_summary?.length
@@ -523,17 +1434,21 @@ function renderBlogPreview() {
       ${sectionsHtml}
       ${qaHtml}
       <textarea id="editClosing" class="editable-body">${escapeHtml((sb.closing_paragraphs || []).join('\n\n'))}</textarea>
+      ${affiliateHtml}
       ${socialHtml}
       <div class="tag-row">
         ${(sb.hashtags || []).map((t) => `<span class="tag-chip">#${escapeHtml(t.replace(/^#/, ''))}</span>`).join('')}
       </div>
     </div>`;
 
-  // 양방향 동기화 바인딩
-  $('editTitle').addEventListener('input', (e) => {
+  // 양방향 동기화 바인딩 (현재 활성 캔버스 내부 스코프)
+  const editTitleEl = canvas.querySelector<HTMLInputElement>('#editTitle');
+  const editIntroEl = canvas.querySelector<HTMLTextAreaElement>('#editIntro');
+  const editClosingEl = canvas.querySelector<HTMLTextAreaElement>('#editClosing');
+  editTitleEl?.addEventListener('input', (e) => {
     if (currentStoryboard) currentStoryboard.title = (e.target as HTMLInputElement).value;
   });
-  $('editIntro').addEventListener('input', (e) => {
+  editIntroEl?.addEventListener('input', (e) => {
     if (currentStoryboard) {
       currentStoryboard.intro_paragraphs = (e.target as HTMLTextAreaElement).value
         .split(/\n{2,}/)
@@ -541,7 +1456,7 @@ function renderBlogPreview() {
         .filter(Boolean);
     }
   });
-  $('editClosing').addEventListener('input', (e) => {
+  editClosingEl?.addEventListener('input', (e) => {
     if (currentStoryboard) {
       currentStoryboard.closing_paragraphs = (e.target as HTMLTextAreaElement).value
         .split(/\n{2,}/)
@@ -621,25 +1536,24 @@ async function handleCopyPost() {
     showToast('먼저 원고를 생성해 주세요.');
     return;
   }
+  const affErr = validateAffiliateBeforeCopy();
+  if (affErr) {
+    showToast(affErr);
+    return;
+  }
   const sb = currentStoryboard;
   const socialLinks = getProfileSocialLinks(getActiveProfile());
-  const lines: string[] = [
-    sb.title,
-    '',
-    ...sb.intro_paragraphs,
-    '',
-    ...(sb.spec_summary.length ? ['▶ 핵심 요약', ...sb.spec_summary.map((s) => `• ${s}`), ''] : []),
-    ...sb.sections.flatMap((s) => [s.subtitle, ...s.paragraphs, '']),
-    ...(sb.qa_list.length ? ['▶ Q&A', ...sb.qa_list.flatMap((q) => [`Q. ${q.question}`, `A. ${q.answer}`, ''])] : []),
-    ...sb.closing_paragraphs,
-    ...(socialLinks.length
-      ? ['', '▶ 공식 채널 바로가기', ...socialLinks.map((s) => `• ${s.label}: ${s.url}`)]
-      : []),
-    '',
-    sb.hashtags.map((t) => `#${t.replace(/^#/, '')}`).join(' '),
-  ];
-  await navigator.clipboard.writeText(lines.join('\n'));
-  showToast('원고 전체 텍스트를 클립보드에 복사했습니다.');
+  const text = buildBlogCopyText({
+    storyboard: sb,
+    affiliate: affiliateState,
+    socialLinks,
+  });
+  await navigator.clipboard.writeText(text);
+  showToast(
+    requiresAffiliatePublishGuard(affiliateState)
+      ? '공정위 고지문과 제휴 링크가 포함된 원고 전체를 복사했습니다.'
+      : '원고 전체 텍스트를 클립보드에 복사했습니다.'
+  );
 }
 
 let lastPublishedUrl = '';
@@ -664,15 +1578,42 @@ function showPublishResultPopup(opts: {
   $('publishResultModal').style.display = 'grid';
 }
 
-async function handlePublish(mode: 'publish' | 'draft') {
+async function handlePublish(mode: 'publish' | 'draft', fromAffiliate = false) {
   if (!currentStoryboard) {
     showToast('발행할 원고가 없습니다. 먼저 원고를 생성해 주세요.');
     return;
   }
-  const target = $<HTMLSelectElement>('publishTargetSelect').value as 'naver' | 'tistory' | 'both';
+
+  if (fromAffiliate) {
+    syncAffiliateStateFromUi();
+  }
+
+  const affErr = validateAffiliateBeforeCopy();
+  if (affErr) {
+    showToast(affErr);
+    return;
+  }
+
+  const target = (
+    fromAffiliate
+      ? $<HTMLSelectElement>('affPublishTargetSelect').value
+      : $<HTMLSelectElement>('publishTargetSelect').value
+  ) as 'naver' | 'tistory' | 'both';
   appState.publishTarget = target;
   const profile = getActiveProfile();
   const sb = currentStoryboard;
+  const isAffiliatePost = fromAffiliate || requiresAffiliatePublishGuard(affiliateState);
+
+  if (isAffiliatePost && target === 'both') {
+    showPublishResultPopup({
+      title: '제휴·고지 원고는 플랫폼별로 1개씩 발행해 주세요',
+      badgeText: '중복 게시 · 검증 보호',
+      badgeKind: 'idle',
+      desc:
+        '제휴 링크가 포함된 원고는 각 에디터의 고지문 위치와 링크 클릭 동작을 개별 검증해야 합니다.\n발행 대상을 [네이버 블로그] 또는 [티스토리] 중 하나로 선택한 뒤 진행해 주세요.',
+    });
+    return;
+  }
 
   const platforms: ('naver' | 'tistory')[] = target === 'both' ? ['naver', 'tistory'] : [target];
   for (const pf of platforms) {
@@ -688,14 +1629,58 @@ async function handlePublish(mode: 'publish' | 'draft') {
     }
   }
 
-  const logBar = $('publishLogBar');
+  // 제휴 원고 발행 전 대상 블로그 계정·제휴 프로그램 최종 확인
+  if (isAffiliatePost) {
+    const activeItem = hasActiveAffiliateLink(affiliateState) ? affiliateState.item : null;
+    const pf = platforms[0];
+    const targetDesc =
+      pf === 'naver'
+        ? `네이버 블로그 (${profile.naverBlogId.trim()})`
+        : `티스토리 (${profile.tistoryBlogName.trim()}.tistory.com)`;
+    const progDesc = activeItem ? PROGRAM_LABEL[activeItem.program] : '협찬·원고료 고지';
+    const extraWarn =
+      pf === 'naver' && activeItem?.program === 'coupang'
+        ? '\n\n※ 주의: 네이버 블로그에 쿠팡파트너스 외부 링크를 게시할 경우 검색 노출 제한 위험이 있으며, 네이버 이용약관상 자동 게시 허용 범위 확인이 필요합니다. [임시/비공개 발행]으로 먼저 확인하는 것을 권장합니다.'
+        : pf === 'naver'
+          ? '\n\n※ 주의: 에디터 검증에서 고지문이나 클릭 가능한 링크가 확인되지 않으면 자동 발행을 중단하고 Chrome 창을 유지합니다.'
+          : '\n\n※ 주의: 발행 후 PC·모바일 실제 화면에서 최상단 고지문과 제휴 링크 동작을 확인해 주세요.';
+    const ok = window.confirm(
+      `[제휴·고지 원고 발행 확인]\n• 대상 블로그: ${targetDesc}\n• 제휴 구분: ${progDesc}\n• 방식: ${
+        mode === 'draft' ? '임시저장 / 비공개' : '공개 발행'
+      }${extraWarn}\n\n계속 진행할까요?`
+    );
+    if (!ok) return;
+  }
+
+  const pendingPlatforms = platforms.filter(
+    (pf) => !completedBlogPlatforms.has(`${profile.id}:${pf}:${mode}`)
+  );
+  if (!pendingPlatforms.length) {
+    showToast('선택한 플랫폼에는 이미 현재 원고가 발행 완료되었습니다. 새 원고를 생성하거나 초기화 후 다시 시도해 주세요.');
+    return;
+  }
+
+  const affiliateDisclosure = getEffectiveDisclosure(affiliateState);
+  const activeAffItem = hasActiveAffiliateLink(affiliateState) ? affiliateState.item : null;
+  const affiliateLinks = activeAffItem
+    ? [
+        {
+          program: activeAffItem.program,
+          productName: activeAffItem.productName.trim(),
+          ctaLabel: activeAffItem.ctaLabel.trim() || DEFAULT_CTA_LABEL[activeAffItem.program],
+          url: activeAffItem.url.trim(),
+        },
+      ]
+    : [];
+
+  const logBar = $(fromAffiliate ? 'affPublishLogBar' : 'publishLogBar');
   logBar.style.display = 'block';
   logBar.textContent = '자동 발행 엔진 준비 중...';
   $('btnCancelPublish').style.display = 'inline-block';
 
   const results: PublishResult[] = [];
   try {
-    for (const pf of platforms) {
+    for (const pf of pendingPlatforms) {
       const task = {
         profileId: profile.id,
         blogId: pf === 'naver' ? profile.naverBlogId.trim() : profile.tistoryBlogName.trim(),
@@ -718,12 +1703,17 @@ async function handlePublish(mode: 'publish' | 'draft') {
         authorFooter: [profile.brandName, profile.authorName, profile.phone].filter(Boolean).join(' · ') || null,
         contactLink: profile.homepageLink || profile.link || null,
         socialLinks: getProfileSocialLinks(profile),
+        affiliateDisclosure,
+        affiliateLinks,
       };
 
       const cmd = pf === 'naver' ? 'publish_naver_post' : 'publish_tistory_post';
       const result = await tauriInvoke<PublishResult>(cmd, { task });
       if (result.success) {
         results.push(result);
+        if (!result.manualActionRequired) {
+          completedBlogPlatforms.add(`${profile.id}:${pf}:${mode}`);
+        }
         logBar.textContent = result.message + (result.postUrl ? ` (${result.postUrl})` : '');
       } else {
         throw new Error(result.error || result.message);
@@ -735,25 +1725,28 @@ async function handlePublish(mode: 'publish' | 'draft') {
     const summaryText = results.map((r) => r.message).join('\n');
     showPublishResultPopup({
       title: needManual
-        ? '글 작성 완료 — Chrome 창에서 버튼만 눌러 주세요'
+        ? '글 작성 완료 — Chrome 창에서 확인 후 마무리해 주세요'
         : mode === 'draft'
           ? '임시저장 / 비공개 발행 완료'
           : '블로그 자동 발행 완료',
       badgeText: needManual
-        ? 'Chrome 창 유지됨 (수동 버튼 클릭 대기)'
-        : `${platforms.map((p) => (p === 'naver' ? '네이버 블로그' : '티스토리')).join(' + ')} 처리 완료`,
+        ? 'Chrome 창 유지됨 (수동 확인 필요)'
+        : `${pendingPlatforms.map((p) => (p === 'naver' ? '네이버 블로그' : '티스토리')).join(' + ')} 처리 완료`,
       badgeKind: needManual ? 'idle' : 'ok',
       desc: summaryText,
       url: firstUrl,
     });
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
+    const partialNote = results.length
+      ? `\n\n[완료된 플랫폼]\n${results.map((r) => `• ${r.platform}: ${r.message}`).join('\n')}\n(재시도 시 이미 완료된 플랫폼은 자동으로 제외됩니다.)`
+      : '';
     logBar.textContent = `발행 오류: ${msg}`;
     showPublishResultPopup({
       title: '발행 중 오류 발생',
-      badgeText: '오류 확인 필요',
+      badgeText: results.length ? '일부 플랫폼 완료 · 오류 확인 필요' : '오류 확인 필요',
       badgeKind: 'err',
-      desc: msg,
+      desc: `${msg}${partialNote}`,
     });
   } finally {
     $('btnCancelPublish').style.display = 'none';
@@ -787,6 +1780,8 @@ async function handleSaveDraft() {
     profileId: getActiveProfile().id,
     storyboard: currentStoryboard,
     photos,
+    affiliate: affiliateState,
+    threads: threadsState,
     updatedAt: '',
   };
   try {
@@ -873,6 +1868,8 @@ async function applyRelayItem(id: string) {
   const list = await tauriInvoke<RelayPayload[]>('list_relay_queue');
   const item = list.find((x) => x.id === id);
   if (!item) return;
+  currentDraftId = '';
+  resetAffiliateAndThreadsState();
   if (item.topic) $<HTMLInputElement>('topicInput').value = item.topic;
   if (item.memo) $<HTMLTextAreaElement>('memoInput').value = item.memo;
   if (item.photos.length) {
@@ -1004,7 +2001,7 @@ function bindEvents() {
   // 사이드바 탭
   document.querySelectorAll<HTMLButtonElement>('.nav-item').forEach((btn) => {
     btn.addEventListener('click', () => {
-      const view = btn.dataset.view as 'blog' | 'reels' | 'settings';
+      const view = btn.dataset.view as 'blog' | 'affiliate' | 'reels' | 'settings';
       if (view) switchView(view);
     });
   });
@@ -1074,17 +2071,113 @@ function bindEvents() {
     userPickedCategory = false;
     $<HTMLInputElement>('topicInput').value = '';
     $<HTMLTextAreaElement>('memoInput').value = '';
+    resetAffiliateAndThreadsState();
     renderPhotoThumbs();
     renderRefList();
     renderBlogPreview();
   });
+
+  // 제휴 · 커머스 스튜디오 전용 바인딩
+  document.querySelectorAll<HTMLButtonElement>('[data-aff-program]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const prog = btn.dataset.affProgram as AffiliateProgram;
+      if (prog) syncAffiliateStateFromUi({ newProgram: prog });
+    });
+  });
+  $('btnLoadDefaultAffLink').addEventListener('click', () => {
+    const prof = getActiveProfile();
+    const defUrl =
+      selectedAffProgram === 'coupang'
+        ? (prof.coupangPartnerLink || '').trim()
+        : (prof.naverCreatorLink || '').trim();
+    if (!defUrl) {
+      showToast(
+        `${PROGRAM_LABEL[selectedAffProgram]} 기본 링크가 설정에 없습니다. [프로필 · 연동 설정]에서 먼저 입력해 주세요.`
+      );
+      return;
+    }
+    $<HTMLInputElement>('affiliateUrlInput').value = defUrl;
+    syncAffiliateStateFromUi({ fromUrlInput: true });
+    showToast('설정에 저장된 기본 제휴 링크를 불러왔습니다.');
+  });
+  $('btnCoupangSearch').addEventListener('click', () => handleCoupangSearch('search'));
+  $('coupangSearchInput').addEventListener('keydown', (e) => {
+    if (e.key === 'Enter') {
+      e.preventDefault();
+      handleCoupangSearch('search');
+    }
+  });
+  $('btnCoupangGoldbox').addEventListener('click', () => handleCoupangSearch('goldbox'));
+  $('btnConvertDeeplink').addEventListener('click', handleConvertCoupangDeeplink);
+  $('coupangSearchResults').addEventListener('click', (e) => {
+    const btn = (e.target as HTMLElement).closest<HTMLButtonElement>('[data-pick-coupang]');
+    if (!btn) return;
+    const item = lastCoupangSearchItems[Number(btn.dataset.pickCoupang)];
+    if (!item) return;
+    $<HTMLInputElement>('affiliateUrlInput').value = item.productUrl;
+    $<HTMLInputElement>('affiliateProductInput').value = item.productName;
+    const priceParts: string[] = [];
+    if (item.productPrice > 0) priceParts.push(`${item.productPrice.toLocaleString('ko-KR')}원`);
+    if (item.isRocket) priceParts.push('로켓배송');
+    else if (item.isFreeShipping) priceParts.push('무료배송');
+    $<HTMLInputElement>('affiliatePriceNoteInput').value = priceParts.join(' · ');
+    $<HTMLInputElement>('affiliateConfirmCheck').checked = true;
+    syncAffiliateStateFromUi({ fromUrlInput: true });
+    showToast(`상품 적용 완료: ${item.productName}`);
+  });
+  $('affiliateUrlInput').addEventListener('input', () => syncAffiliateStateFromUi({ fromUrlInput: true }));
+  $('affiliateProductInput').addEventListener('input', () => syncAffiliateStateFromUi());
+  $('affiliatePriceNoteInput').addEventListener('input', () => syncAffiliateStateFromUi());
+  $('affiliateCtaInput').addEventListener('input', () => syncAffiliateStateFromUi());
+  $('affiliateConfirmCheck').addEventListener('change', () => syncAffiliateStateFromUi());
+  $<HTMLInputElement>('affPhotoFileInput').addEventListener('change', async (e) => {
+    const files = (e.target as HTMLInputElement).files;
+    if (!files?.length) return;
+    for (const f of Array.from(files)) {
+      photos.push(await fileToCompressedPhoto(f));
+    }
+    (e.target as HTMLInputElement).value = '';
+    renderPhotoThumbs();
+  });
+  $('affPhotoThumbGrid').addEventListener('click', (e) => {
+    const btn = (e.target as HTMLElement).closest<HTMLButtonElement>('[data-del-photo]');
+    if (!btn) return;
+    photos.splice(Number(btn.dataset.delPhoto), 1);
+    renderPhotoThumbs();
+  });
+  $('btnAffClearPhotos').addEventListener('click', () => {
+    photos = [];
+    renderPhotoThumbs();
+  });
+  $('btnGenerateAffBlog').addEventListener('click', handleGenerateAffBlog);
+  $('btnAffSaveDraft').addEventListener('click', handleSaveDraft);
+  $('btnAffReset').addEventListener('click', () => {
+    currentStoryboard = null;
+    currentDraftId = '';
+    photos = [];
+    resetAffiliateAndThreadsState();
+    renderPhotoThumbs();
+    renderBlogPreview();
+  });
+  document.querySelectorAll<HTMLButtonElement>('[data-aff-preview-mode]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      affPreviewMode = (btn.dataset.affPreviewMode as 'visual' | 'mobile' | 'threads') || 'visual';
+      document.querySelectorAll('[data-aff-preview-mode]').forEach((b) => b.classList.toggle('is-active', b === btn));
+      renderBlogPreview();
+    });
+  });
+  $('btnAffCopyPost').addEventListener('click', handleCopyPost);
+  $('btnAffPublishDraft').addEventListener('click', () => handlePublish('draft', true));
+  $('btnAffPublishLive').addEventListener('click', () => handlePublish('publish', true));
+  syncAffiliateUiFromState();
+
   $('btnSaveDraft').addEventListener('click', handleSaveDraft);
   $('btnGoReels').addEventListener('click', async () => {
     await initReelsFromCurrentBlog();
     switchView('reels');
   });
 
-  // 미리보기 모드 전환
+  // 미리보기 모드 전환 (블로그 스튜디오)
   document.querySelectorAll<HTMLButtonElement>('[data-preview-mode]').forEach((btn) => {
     btn.addEventListener('click', () => {
       previewMode = (btn.dataset.previewMode as 'visual' | 'mobile') || 'visual';
@@ -1093,10 +2186,10 @@ function bindEvents() {
     });
   });
 
-  // 복사 & 발행
+  // 복사 & 발행 (블로그 스튜디오)
   $('btnCopyPost').addEventListener('click', handleCopyPost);
-  $('btnPublishDraft').addEventListener('click', () => handlePublish('draft'));
-  $('btnPublishLive').addEventListener('click', () => handlePublish('publish'));
+  $('btnPublishDraft').addEventListener('click', () => handlePublish('draft', false));
+  $('btnPublishLive').addEventListener('click', () => handlePublish('publish', false));
   $('btnCancelPublish').addEventListener('click', () => {
     tauriInvoke('cancel_publish').catch(() => {});
     showToast('발행 중단 요청을 보냈습니다.');
@@ -1131,12 +2224,30 @@ function bindEvents() {
       $<HTMLSelectElement>('industrySelect').value = d.industry || 'commerce';
       $<HTMLInputElement>('topicInput').value = d.topic || '';
       $<HTMLTextAreaElement>('memoInput').value = d.memo || '';
+
+      const affSanitized = sanitizeAffiliateDraft(d.affiliate);
+      const thrSanitized = sanitizeThreadsDraft(d.threads);
+      affiliateState = affSanitized.data;
+      threadsState = thrSanitized.data;
+      completedBlogPlatforms.clear();
+      syncAffiliateUiFromState();
+
       renderCategoryPills();
       renderPhotoThumbs();
-      renderBlogPreview();
       $('draftsModal').style.display = 'none';
-      switchView('blog');
-      showToast('임시저장 원고를 불러왔습니다.');
+      switchView(hasActiveAffiliateLink(affiliateState) ? 'affiliate' : 'blog');
+      renderBlogPreview();
+
+      const warnings: string[] = [];
+      if (affSanitized.warning) warnings.push(affSanitized.warning);
+      if (thrSanitized.warning) warnings.push(thrSanitized.warning);
+      if (d.profileId && d.profileId !== getActiveProfile().id) {
+        const savedProf = appState.profiles.find((p) => p.id === d.profileId);
+        warnings.push(
+          `저장 당시 프로필(${savedProf?.profileName || d.profileId})과 현재 프로필이 다릅니다. 게시 전 계정을 확인해 주세요.`
+        );
+      }
+      showToast(warnings.length ? warnings.join(' ') : '임시저장 원고를 불러왔습니다.');
       return;
     }
     const delBtn = (e.target as HTMLElement).closest<HTMLButtonElement>('[data-del-draft]');
@@ -1359,6 +2470,9 @@ function bindEvents() {
     const p = getActiveProfile();
     p.naverBlogId = $<HTMLInputElement>('cfgNaverId').value.trim();
     p.tistoryBlogName = $<HTMLInputElement>('cfgTistoryName').value.trim();
+    p.coupangPartnerLink = $<HTMLInputElement>('cfgCoupangPartnerLink').value.trim();
+    p.coupangSubId = $<HTMLInputElement>('cfgCoupangSubId').value.trim();
+    p.naverCreatorLink = $<HTMLInputElement>('cfgNaverCreatorLink').value.trim();
     p.profileName = $<HTMLInputElement>('cfgProfileName').value.trim() || '프로필';
     p.personaMode = $<HTMLSelectElement>('cfgPersonaMode').value as 'business' | 'reviewer';
     p.brandName = $<HTMLInputElement>('cfgBrandName').value.trim();
@@ -1608,6 +2722,122 @@ function bindEvents() {
       showToast(res.message);
     } catch (err) {
       setLoginStatusUI('tistory', 'err', `오류: ${err}`);
+    }
+  });
+
+  // Threads 공식 API 설정 (OS 자격 증명 저장소 연동)
+  $('btnThreadsSaveToken').addEventListener('click', async () => {
+    const token = $<HTMLInputElement>('cfgThreadsToken').value.trim();
+    if (!token) {
+      showToast('저장할 Threads 액세스 토큰을 입력해 주세요.');
+      return;
+    }
+    try {
+      await tauriInvoke('save_threads_token', { profileId: getActiveProfile().id, token });
+      $<HTMLInputElement>('cfgThreadsToken').value = '';
+      setThreadsStatusUI('idle', '토큰을 OS 자격 증명 저장소에 저장했습니다. [연결 · 한도 확인]을 눌러 주세요.');
+      showToast('Threads 토큰을 OS 자격 증명 저장소에 안전하게 저장했습니다.');
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      setThreadsStatusUI('err', `저장 오류: ${msg}`);
+      showToast(`토큰 저장 오류: ${msg}`);
+    }
+  });
+
+  $('btnThreadsTest').addEventListener('click', async () => {
+    setThreadsStatusUI('idle', 'Threads 계정 및 24시간 발행 한도를 확인 중...');
+    try {
+      const p = getActiveProfile();
+      const res = await tauriInvoke<ThreadsConnectionResult>('test_threads_connection', { profileId: p.id });
+      if (res.ok && res.userId) {
+        p.threadsUserId = res.userId;
+        p.threadsHandle = res.username || '';
+        await persistState();
+        setThreadsStatusUI('ok', res.message);
+        if (activeView === 'affiliate' && affPreviewMode === 'threads') renderBlogPreview();
+      } else {
+        setThreadsStatusUI('err', res.message);
+      }
+      showToast(res.message);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      setThreadsStatusUI('err', `연결 오류: ${msg}`);
+      showToast(`Threads 연결 오류: ${msg}`);
+    }
+  });
+
+  $('btnThreadsRefresh').addEventListener('click', async () => {
+    setThreadsStatusUI('idle', 'Threads 장기 토큰(60일) 갱신 중...');
+    try {
+      const res = await tauriInvoke<ThreadsRefreshResult>('refresh_threads_token', {
+        profileId: getActiveProfile().id,
+      });
+      setThreadsStatusUI(res.ok ? 'ok' : 'err', res.message);
+      showToast(res.message);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      setThreadsStatusUI('err', `갱신 오류: ${msg}`);
+      showToast(`Threads 토큰 갱신 오류: ${msg}`);
+    }
+  });
+
+  $('btnThreadsDeleteToken').addEventListener('click', async () => {
+    try {
+      const p = getActiveProfile();
+      await tauriInvoke('delete_threads_token', { profileId: p.id });
+      p.threadsUserId = '';
+      p.threadsHandle = '';
+      await persistState();
+      $<HTMLInputElement>('cfgThreadsToken').value = '';
+      setThreadsStatusUI('idle', 'Threads 연결을 해제하고 OS 자격 증명 저장소에서 토큰을 삭제했습니다.');
+      if (activeView === 'affiliate' && affPreviewMode === 'threads') renderBlogPreview();
+      showToast('Threads 연결을 해제했습니다.');
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      setThreadsStatusUI('err', `해제 오류: ${msg}`);
+      showToast(`Threads 해제 오류: ${msg}`);
+    }
+  });
+
+  // 쿠팡파트너스 Open API 키 설정 (OS 자격 증명 저장소 연동)
+  $('btnCoupangSaveKeys').addEventListener('click', async () => {
+    const ak = $<HTMLInputElement>('cfgCoupangAccessKey').value.trim();
+    const sk = $<HTMLInputElement>('cfgCoupangSecretKey').value.trim();
+    if (!ak || !sk) {
+      showToast('Access Key와 Secret Key를 모두 입력해 주세요.');
+      return;
+    }
+    try {
+      const p = getActiveProfile();
+      p.coupangSubId = $<HTMLInputElement>('cfgCoupangSubId').value.trim();
+      await persistState();
+      const st = await tauriInvoke<CoupangApiStatus>('save_coupang_api_keys', {
+        profileId: p.id,
+        accessKey: ak,
+        secretKey: sk,
+      });
+      $<HTMLInputElement>('cfgCoupangAccessKey').value = '';
+      $<HTMLInputElement>('cfgCoupangSecretKey').value = '';
+      setCoupangApiStatusUI('ok', st.message);
+      showToast(st.message);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      setCoupangApiStatusUI('err', `저장 오류: ${msg}`);
+      showToast(`쿠팡 API 키 저장 오류: ${msg}`);
+    }
+  });
+
+  $('btnCoupangDeleteKeys').addEventListener('click', async () => {
+    try {
+      await tauriInvoke('delete_coupang_api_keys', { profileId: getActiveProfile().id });
+      $<HTMLInputElement>('cfgCoupangAccessKey').value = '';
+      $<HTMLInputElement>('cfgCoupangSecretKey').value = '';
+      setCoupangApiStatusUI('idle', 'OS 자격 증명 저장소에서 쿠팡파트너스 API 키를 삭제했습니다.');
+      showToast('쿠팡파트너스 API 키를 삭제했습니다.');
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      setCoupangApiStatusUI('err', `삭제 오류: ${msg}`);
+      showToast(`API 키 삭제 오류: ${msg}`);
     }
   });
 

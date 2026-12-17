@@ -31,6 +31,16 @@ pub struct BlogProfile {
     pub card_image_data_url: String,
     pub naver_blog_id: String,
     pub tistory_blog_name: String,
+    #[serde(default)]
+    pub threads_user_id: String,
+    #[serde(default)]
+    pub threads_handle: String,
+    #[serde(default)]
+    pub coupang_partner_link: String,
+    #[serde(default)]
+    pub coupang_sub_id: String,
+    #[serde(default)]
+    pub naver_creator_link: String,
     pub style_guide: String,
     pub style_source_url: String,
     pub card_theme: String,
@@ -58,6 +68,11 @@ impl Default for BlogProfile {
             card_image_data_url: String::new(),
             naver_blog_id: String::new(),
             tistory_blog_name: String::new(),
+            threads_user_id: String::new(),
+            threads_handle: String::new(),
+            coupang_partner_link: String::new(),
+            coupang_sub_id: String::new(),
+            naver_creator_link: String::new(),
             style_guide: String::new(),
             style_source_url: String::new(),
             card_theme: "modern-dark".to_string(),
@@ -112,6 +127,10 @@ pub struct BlogDraft {
     pub profile_id: String,
     pub storyboard: serde_json::Value,
     pub photos: Vec<serde_json::Value>,
+    #[serde(default)]
+    pub affiliate: Option<serde_json::Value>,
+    #[serde(default)]
+    pub threads: Option<serde_json::Value>,
     pub updated_at: String,
 }
 
@@ -231,4 +250,94 @@ pub fn delete_draft(id: &str) -> Result<()> {
         fs::remove_file(path)?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn blog_draft_deserializes_legacy_json_without_affiliate_or_threads() {
+        let legacy = r#"{
+            "id": "legacy-1",
+            "title": "기존 원고",
+            "industry": "commerce",
+            "category": "review",
+            "topic": "테스트",
+            "memo": "",
+            "profileId": "default",
+            "storyboard": {},
+            "photos": [],
+            "updatedAt": "2026-12-01T00:00:00Z"
+        }"#;
+        let parsed: BlogDraft = serde_json::from_str(legacy).expect("legacy draft must parse");
+        assert_eq!(parsed.id, "legacy-1");
+        assert!(parsed.affiliate.is_none());
+        assert!(parsed.threads.is_none());
+    }
+
+    #[test]
+    fn blog_draft_roundtrips_affiliate_and_threads_preserving_raw_url() {
+        let raw_url = "https://link.coupang.com/a/abc123?lptag=AF12345&subid=test%201";
+        let draft = BlogDraft {
+            id: "aff-1".to_string(),
+            title: "제휴 원고".to_string(),
+            industry: "commerce".to_string(),
+            category: "review".to_string(),
+            topic: "상품 리뷰".to_string(),
+            memo: String::new(),
+            profile_id: "default".to_string(),
+            storyboard: serde_json::json!({}),
+            photos: vec![],
+            affiliate: Some(serde_json::json!({
+                "enabled": true,
+                "keepDisclosureWithoutLink": false,
+                "item": {
+                    "program": "coupang",
+                    "url": raw_url,
+                    "productName": "테스트 상품",
+                    "ctaLabel": "쿠팡에서 상품 확인하기",
+                    "programConfirmed": true
+                }
+            })),
+            threads: Some(serde_json::json!({
+                "bodyText": "요약 본문",
+                "replyText": "상품 링크입니다",
+                "includeReplyLink": true
+            })),
+            updated_at: "2026-12-17T00:00:00Z".to_string(),
+        };
+        let serialized = serde_json::to_string(&draft).expect("serialize");
+        let parsed: BlogDraft = serde_json::from_str(&serialized).expect("deserialize");
+        assert_eq!(
+            parsed.affiliate.as_ref().unwrap()["item"]["url"].as_str(),
+            Some(raw_url)
+        );
+        assert_eq!(
+            parsed.threads.as_ref().unwrap()["bodyText"].as_str(),
+            Some("요약 본문")
+        );
+    }
+
+    #[test]
+    fn blog_draft_tolerates_unknown_or_corrupted_nested_affiliate_values() {
+        let corrupted = r#"{
+            "id": "corrupt-1",
+            "title": "손상 테스트",
+            "industry": "commerce",
+            "category": "review",
+            "topic": "",
+            "memo": "",
+            "profileId": "default",
+            "storyboard": {},
+            "photos": [],
+            "affiliate": { "enabled": "invalid", "item": { "program": "unknown_enum" } },
+            "threads": "not-an-object",
+            "updatedAt": "2026-12-17T00:00:00Z"
+        }"#;
+        let parsed: BlogDraft = serde_json::from_str(corrupted)
+            .expect("corrupted nested affiliate/threads must not drop draft");
+        assert_eq!(parsed.id, "corrupt-1");
+        assert!(parsed.affiliate.is_some());
+    }
 }

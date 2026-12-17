@@ -1,11 +1,17 @@
+mod coupang_api;
 mod publishers;
 mod relay_server;
 mod storage;
 mod style_learner;
 
 use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
+use coupang_api::{CoupangApiState, CoupangApiStatus, CoupangDeeplinkResult, CoupangProductItem};
 use publishers::chrome::{LoginCheckResult, PublishController, PublishResult, PublishTask};
-use publishers::{naver, tistory};
+use publishers::threads::{
+    ThreadsConnectionResult, ThreadsContainerCreateResult, ThreadsContainerStatusResult,
+    ThreadsPublishOutcome, ThreadsRefreshResult,
+};
+use publishers::{naver, threads, tistory};
 use relay_server::{RelayManager, RelayPayload, RelayServerInfo};
 use storage::{AppStateData, BlogDraft, BlogDraftSummary};
 use style_learner::StyleSamplesResult;
@@ -220,6 +226,124 @@ fn cancel_publish(ctrl: State<'_, PublishController>) {
     ctrl.cancel();
 }
 
+#[tauri::command]
+fn save_threads_token(profile_id: String, token: String) -> Result<(), String> {
+    threads::save_threads_token(&profile_id, &token).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn delete_threads_token(profile_id: String) -> Result<(), String> {
+    threads::delete_threads_token(&profile_id).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn has_threads_token(profile_id: String) -> bool {
+    threads::has_threads_token(&profile_id)
+}
+
+#[tauri::command]
+async fn test_threads_connection(profile_id: String) -> Result<ThreadsConnectionResult, String> {
+    threads::test_threads_connection(&profile_id)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn refresh_threads_token(profile_id: String) -> Result<ThreadsRefreshResult, String> {
+    threads::refresh_threads_token(&profile_id)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn create_threads_container(
+    profile_id: String,
+    user_id: String,
+    text: String,
+    reply_to_id: Option<String>,
+) -> Result<ThreadsContainerCreateResult, String> {
+    threads::create_threads_container(&profile_id, &user_id, &text, reply_to_id)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn check_threads_container(
+    profile_id: String,
+    creation_id: String,
+) -> Result<ThreadsContainerStatusResult, String> {
+    threads::check_threads_container(&profile_id, &creation_id)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn publish_threads_container(
+    profile_id: String,
+    user_id: String,
+    creation_id: String,
+) -> Result<ThreadsPublishOutcome, String> {
+    threads::publish_threads_container(&profile_id, &user_id, &creation_id)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn save_coupang_api_keys(
+    profile_id: String,
+    access_key: String,
+    secret_key: String,
+) -> Result<CoupangApiStatus, String> {
+    coupang_api::save_coupang_api_keys(&profile_id, &access_key, &secret_key)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn delete_coupang_api_keys(profile_id: String) -> Result<(), String> {
+    coupang_api::delete_coupang_api_keys(&profile_id).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn get_coupang_api_status(profile_id: String) -> CoupangApiStatus {
+    coupang_api::get_coupang_api_status(&profile_id)
+}
+
+#[tauri::command]
+async fn coupang_search_products(
+    state: State<'_, CoupangApiState>,
+    profile_id: String,
+    keyword: String,
+    limit: Option<u32>,
+    sub_id: Option<String>,
+) -> Result<Vec<CoupangProductItem>, String> {
+    coupang_api::search_products(&state, &profile_id, &keyword, limit, sub_id)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn coupang_get_goldbox(
+    state: State<'_, CoupangApiState>,
+    profile_id: String,
+    sub_id: Option<String>,
+) -> Result<Vec<CoupangProductItem>, String> {
+    coupang_api::get_goldbox_products(&state, &profile_id, sub_id)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn coupang_convert_deeplink(
+    state: State<'_, CoupangApiState>,
+    profile_id: String,
+    coupang_url: String,
+    sub_id: Option<String>,
+) -> Result<CoupangDeeplinkResult, String> {
+    coupang_api::convert_deeplink(&state, &profile_id, &coupang_url, sub_id)
+        .await
+        .map_err(|e| e.to_string())
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
@@ -244,6 +368,7 @@ pub fn run() {
         })
         .manage(RelayManager::default())
         .manage(PublishController::default())
+        .manage(CoupangApiState::default())
         .invoke_handler(tauri::generate_handler![
             load_app_state,
             save_app_state,
@@ -263,7 +388,21 @@ pub fn run() {
             publish_tistory_post,
             cancel_publish,
             open_external_url,
-            generate_free_ai_image
+            generate_free_ai_image,
+            save_threads_token,
+            delete_threads_token,
+            has_threads_token,
+            test_threads_connection,
+            refresh_threads_token,
+            create_threads_container,
+            check_threads_container,
+            publish_threads_container,
+            save_coupang_api_keys,
+            delete_coupang_api_keys,
+            get_coupang_api_status,
+            coupang_search_products,
+            coupang_get_goldbox,
+            coupang_convert_deeplink
         ])
         .run(tauri::generate_context!())
         .expect("PostReel Tauri 앱 실행 중 오류가 발생했습니다.");

@@ -25,6 +25,11 @@ export interface BlogProfile {
   cardImageDataUrl: string;
   naverBlogId: string;
   tistoryBlogName: string;
+  threadsUserId?: string;
+  threadsHandle?: string;
+  coupangPartnerLink?: string;
+  coupangSubId?: string;
+  naverCreatorLink?: string;
   styleGuide: string;
   styleSourceUrl: string;
   cardTheme: CardThemeId;
@@ -92,6 +97,103 @@ export interface BlogDraftSummary {
   updatedAt: string;
 }
 
+export type AffiliateProgram = 'coupang' | 'naver_creator';
+
+export interface AffiliateItem {
+  program: AffiliateProgram;
+  url: string;
+  productName: string;
+  priceNote?: string;
+  ctaLabel: string;
+  programConfirmed: boolean;
+}
+
+export interface AffiliateDraftData {
+  enabled: boolean;
+  keepDisclosureWithoutLink: boolean;
+  customDisclosureText?: string;
+  item: AffiliateItem | null;
+}
+
+export type ThreadsStepStatus = 'idle' | 'pending' | 'published' | 'unknown' | 'failed';
+
+export interface ThreadsPublishState {
+  accountUserId: string;
+  rootCreationId?: string;
+  rootPostId?: string;
+  rootStatus: ThreadsStepStatus;
+  replyCreationId?: string;
+  replyPostId?: string;
+  replyStatus: ThreadsStepStatus;
+  lastError?: string;
+  updatedAt?: string;
+}
+
+export interface ThreadsDraftData {
+  bodyText: string;
+  replyText: string;
+  includeReplyLink: boolean;
+  publishState?: ThreadsPublishState | null;
+}
+
+export interface ThreadsConnectionResult {
+  ok: boolean;
+  userId: string | null;
+  username: string | null;
+  postQuotaUsage: number | null;
+  postQuotaTotal: number | null;
+  replyQuotaUsage: number | null;
+  replyQuotaTotal: number | null;
+  message: string;
+}
+
+export interface ThreadsContainerCreateResult {
+  creationId: string;
+}
+
+export interface ThreadsContainerStatusResult {
+  creationId: string;
+  status: string;
+  errorMessage: string | null;
+}
+
+export interface ThreadsPublishOutcome {
+  status: 'published' | 'unknown' | 'failed';
+  postId: string | null;
+  recovered: boolean;
+  message: string;
+  error: string | null;
+}
+
+export interface ThreadsRefreshResult {
+  ok: boolean;
+  expiresInSecs: number | null;
+  message: string;
+}
+
+export interface CoupangApiStatus {
+  configured: boolean;
+  accessKeyMasked: string | null;
+  message: string;
+}
+
+export interface CoupangProductItem {
+  productId: number;
+  productName: string;
+  productPrice: number;
+  productImage: string;
+  productUrl: string;
+  categoryName: string;
+  isRocket: boolean;
+  isFreeShipping: boolean;
+}
+
+export interface CoupangDeeplinkResult {
+  originalUrl: string;
+  shortenUrl: string;
+  landingUrl: string;
+}
+
 export interface BlogDraft {
   id: string;
   title: string;
@@ -102,6 +204,8 @@ export interface BlogDraft {
   profileId: string;
   storyboard: Storyboard;
   photos: PhotoItem[];
+  affiliate?: AffiliateDraftData;
+  threads?: ThreadsDraftData;
   updatedAt: string;
 }
 

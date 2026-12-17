@@ -46,6 +46,15 @@ pub struct SocialLink {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct PublishAffiliateLink {
+    pub program: String, // "coupang" | "naver_creator"
+    pub product_name: String,
+    pub cta_label: String,
+    pub url: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct PublishTask {
     pub profile_id: String,
     pub blog_id: String,        // 네이버 ID 또는 티스토리 블로그명
@@ -64,6 +73,54 @@ pub struct PublishTask {
     pub contact_link: Option<String>,
     #[serde(default)]
     pub social_links: Vec<SocialLink>,
+    #[serde(default)]
+    pub affiliate_disclosure: Option<String>,
+    #[serde(default)]
+    pub affiliate_links: Vec<PublishAffiliateLink>,
+}
+
+/// 브라우저 실행 전에 제휴 링크 URL 보안 및 공정위 고지문 필수 포함 여부를 검증합니다.
+pub fn validate_publish_task_affiliate(task: &PublishTask) -> Result<()> {
+    if task.affiliate_links.is_empty() {
+        return Ok(());
+    }
+    let disc = task
+        .affiliate_disclosure
+        .as_deref()
+        .map(str::trim)
+        .unwrap_or("");
+    if disc.is_empty() {
+        return Err(anyhow!(
+            "제휴 링크가 포함된 원고에는 공정위 대가성 고지문이 반드시 필요합니다."
+        ));
+    }
+    for item in &task.affiliate_links {
+        if item.program != "coupang" && item.program != "naver_creator" {
+            return Err(anyhow!("지원하지 않는 제휴 프로그램({})입니다.", item.program));
+        }
+        if item.product_name.trim().is_empty() {
+            return Err(anyhow!("제휴 상품명이 비어 있습니다."));
+        }
+        let raw = item.url.trim();
+        if raw.is_empty() || raw.chars().any(|c| c.is_control() || c.is_whitespace()) {
+            return Err(anyhow!(
+                "제휴 링크 URL에 공백, 줄바꿈 또는 제어문자를 포함할 수 없습니다."
+            ));
+        }
+        let parsed = url::Url::parse(raw)
+            .map_err(|_| anyhow!("올바른 제휴 링크 URL 형식이 아닙니다."))?;
+        if parsed.scheme() != "https" {
+            return Err(anyhow!("보안을 위해 제휴 링크는 https:// 주소만 허용됩니다."));
+        }
+        if !parsed.username().is_empty() || parsed.password().is_some() {
+            return Err(anyhow!("사용자 인증 정보가 포함된 URL은 사용할 수 없습니다."));
+        }
+        let host = parsed.host_str().unwrap_or("");
+        if host.is_empty() || !host.contains('.') {
+            return Err(anyhow!("유효한 제휴 링크 도메인이 아닙니다."));
+        }
+    }
+    Ok(())
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

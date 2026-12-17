@@ -13,7 +13,8 @@ use tokio::time::sleep;
 
 use super::chrome::{
     backup_cookies, decode_data_url_to_temp_file, launch_chrome, profile_dir_for, restore_cookies,
-    LoginCheckResult, PublishController, PublishResult, PublishTask,
+    validate_publish_task_affiliate, LoginCheckResult, PublishController, PublishResult,
+    PublishTask,
 };
 
 const NAVER_COOKIE_FILE: &str = ".naver_cookies.json";
@@ -387,6 +388,7 @@ async fn publish_to_naver_inner(
     if blog_id.is_empty() {
         return Err(anyhow!("네이버 블로그 ID가 설정되지 않았습니다."));
     }
+    validate_publish_task_affiliate(task)?;
 
     let dir = profile_dir_for("naver", &task.profile_id)?;
     let temp_dir = tempfile::tempdir()?;
@@ -429,7 +431,8 @@ async fn publish_to_naver_inner(
         ));
     }
 
-    // 에디터 로드 대기
+    // 에디터 로드 대기 (실제 준비 여부 확인)
+    let mut editor_ready = false;
     for _ in 0..25 {
         let ready: bool = page
             .evaluate("() => !!document.querySelector('.se-title-text')")
@@ -438,32 +441,71 @@ async fn publish_to_naver_inner(
             .and_then(|v| v.into_value().ok())
             .unwrap_or(false);
         if ready {
+            editor_ready = true;
             break;
         }
         sleep(Duration::from_millis(500)).await;
+    }
+    if !editor_ready {
+        let _ = browser.close().await;
+        handle.abort();
+        return Err(anyhow!(
+            "네이버 스마트에디터가 준비되지 않았습니다. 로그인 상태 또는 네트워크를 확인해 주세요."
+        ));
     }
 
     dismiss_editor_popups(&page).await;
 
     // 1) 제목 입력
     emit_log(app, format!("제목 입력 중: {}", task.title));
-    let _ = page
-        .evaluate("() => { const el = document.querySelector('.se-title-text'); if (el) el.click(); }")
-        .await;
+    let title_focused: bool = page
+        .evaluate("() => { const el = document.querySelector('.se-title-text'); if (!el) return false; el.click(); return true; }")
+        .await
+        .ok()
+        .and_then(|v| v.into_value().ok())
+        .unwrap_or(false);
+    if !title_focused {
+        let _ = browser.close().await;
+        handle.abort();
+        return Err(anyhow!("네이버 에디터 제목 영역에 포커스하지 못했습니다."));
+    }
     sleep(Duration::from_millis(300)).await;
     insert_text_cdp(&page, &task.title).await?;
     sleep(Duration::from_millis(300)).await;
 
     // 2) 본문 포커스
-    let _ = page
+    let body_focused: bool = page
         .evaluate(
             r#"(() => {
                 const p = document.querySelector('.se-main-container .se-component.se-text .se-text-paragraph');
-                if (p) p.click();
+                if (!p) return false;
+                p.click();
+                return true;
             })()"#,
         )
-        .await;
+        .await
+        .ok()
+        .and_then(|v| v.into_value().ok())
+        .unwrap_or(false);
+    if !body_focused {
+        let _ = browser.close().await;
+        handle.abort();
+        return Err(anyhow!("네이버 에디터 본문 영역에 포커스하지 못했습니다."));
+    }
     sleep(Duration::from_millis(350)).await;
+
+    // 2-1) 공정위 대가성 고지문 (본문 최상단 고정 삽입)
+    if let Some(disc) = task
+        .affiliate_disclosure
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        emit_log(app, "공정위 대가성 고지문을 본문 최상단에 입력 중...");
+        insert_text_cdp(&page, disc).await?;
+        press_enter(&page).await?;
+        press_enter(&page).await?;
+    }
 
     // 3) 도입부 입력
     emit_log(app, "도입부 및 핵심 요약 입력 중...");
@@ -547,6 +589,26 @@ async fn publish_to_naver_inner(
         press_enter(&page).await?;
         press_enter(&page).await?;
     }
+    if !task.affiliate_links.is_empty() {
+        emit_log(app, "제휴 상품 링크 입력 중...");
+        insert_text_cdp(&page, "▶ 추천 상품 바로가기").await?;
+        press_enter(&page).await?;
+        for item in &task.affiliate_links {
+            let label = item.cta_label.trim();
+            let prod = item.product_name.trim();
+            let heading = if label.is_empty() {
+                format!("• {}", prod)
+            } else {
+                format!("• {} — {}", prod, label)
+            };
+            insert_text_cdp(&page, &heading).await?;
+            press_enter(&page).await?;
+            insert_text_cdp(&page, item.url.trim()).await?;
+            press_enter(&page).await?;
+            sleep(Duration::from_millis(900)).await;
+        }
+        press_enter(&page).await?;
+    }
     if let Some(footer) = &task.author_footer {
         if !footer.trim().is_empty() {
             insert_text_cdp(&page, footer).await?;
@@ -575,6 +637,81 @@ async fn publish_to_naver_inner(
     }
     if let Some(cf) = card_file {
         let _ = upload_images_to_naver(&page, &[cf]).await;
+    }
+
+    // 7-1) 제휴/고지 원고 DOM 사후 검증 게이트 (최상단 고지문 + 클릭 가능한 링크 확인)
+    let expected_disc = task
+        .affiliate_disclosure
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    if expected_disc.is_some() || !task.affiliate_links.is_empty() {
+        emit_log(app, "에디터 DOM에서 최상단 고지문 및 제휴 링크 반영 여부를 검증 중...");
+        let expected_urls: Vec<String> = task
+            .affiliate_links
+            .iter()
+            .map(|l| l.url.trim().to_string())
+            .collect();
+        let verify_payload = serde_json::json!({
+            "disclosure": expected_disc.unwrap_or(""),
+            "urls": expected_urls
+        });
+        let verify_js = format!(
+            r#"(() => {{
+                const p = {};
+                const root = document.querySelector('.se-main-container') || document.body;
+                const fullText = (root && root.innerText) ? root.innerText : '';
+                const headText = fullText.slice(0, 500);
+                const hasDisclosure = !p.disclosure || headText.includes(p.disclosure);
+                const anchors = Array.from(root.querySelectorAll('a[href]')).map(a => a.getAttribute('href') || a.href || '');
+                const ogCards = root.querySelectorAll('.se-component.se-oglink, .se-oglink-info').length;
+                const allClickable = p.urls.every(u => anchors.some(h => h.includes(u)) || ogCards > 0);
+                return {{ hasDisclosure, allClickable }};
+            }})()"#,
+            verify_payload
+        );
+        let (has_disc, all_clickable) = page
+            .evaluate(verify_js)
+            .await
+            .ok()
+            .and_then(|v| v.into_value::<serde_json::Value>().ok())
+            .map(|obj| {
+                (
+                    obj.get("hasDisclosure").and_then(|b| b.as_bool()).unwrap_or(false),
+                    obj.get("allClickable").and_then(|b| b.as_bool()).unwrap_or(false),
+                )
+            })
+            .unwrap_or((false, false));
+
+        if !has_disc || !all_clickable {
+            let mut reasons = Vec::new();
+            if !has_disc {
+                reasons.push("본문 최상단 공정위 고지문 확인 실패");
+            }
+            if !all_clickable {
+                reasons.push("제휴 링크가 클릭 가능한 링크/카드로 변환되지 않음");
+            }
+            let reason_str = reasons.join(", ");
+            emit_log(
+                app,
+                format!("사후 검증 경고({}) — 자동 발행을 중단하고 Chrome 창을 유지합니다.", reason_str),
+            );
+            let _ = backup_cookies(&page, &dir, NAVER_COOKIE_FILE, NAVER_DOMAINS).await;
+            handle.abort();
+            std::mem::forget(browser);
+            return Ok(PublishResult {
+                success: true,
+                manual_action_required: true,
+                platform: "naver".to_string(),
+                mode: task.mode.clone(),
+                post_url: Some(write_url),
+                message: format!(
+                    "자동 발행 전 에디터 검증에서 확인이 필요한 항목({})이 발견되어 발행을 보류했습니다. 열려 있는 Chrome 창에서 고지문 위치와 제휴 링크 클릭 동작을 직접 확인한 뒤 [저장] 또는 [발행]을 눌러 주세요.",
+                    reason_str
+                ),
+                error: None,
+            });
+        }
     }
 
     // 8) 발행 또는 임시저장
